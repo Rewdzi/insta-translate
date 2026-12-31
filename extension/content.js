@@ -19,6 +19,7 @@
   const inFlightWebhookHashes = new Set();
   const localTranslators = new Map();
   let localDetectorPromise = null;
+  let localDetectorCheckedAt = 0;
   let webhookSyncBusy = false;
   let webhookSyncPending = false;
   const visitedChatsThisSession = new Set();
@@ -45,11 +46,17 @@
   async function getLocalDetector() {
     if (typeof globalThis.LanguageDetector?.availability !== "function") return null;
     if (!localDetectorPromise) {
+      // Avoid re-checking unavailable/not-downloaded local detector on every single message
+      if (Date.now() - localDetectorCheckedAt < 60000) return null;
+      localDetectorCheckedAt = Date.now();
       localDetectorPromise = (async () => {
         try {
-          const avail = await withTimeout(globalThis.LanguageDetector.availability(), 2000);
-          if (avail !== "available") return null;
-          return await withTimeout(globalThis.LanguageDetector.create(), 4000);
+          const avail = await withTimeout(globalThis.LanguageDetector.availability(), 1500);
+          if (avail !== "available") {
+            localDetectorPromise = null;
+            return null;
+          }
+          return await withTimeout(globalThis.LanguageDetector.create(), 3500);
         } catch {
           localDetectorPromise = null;
           return null;
@@ -914,73 +921,55 @@
     return items;
   }
 
-  async function dispatchWebhookItem({
-    hash,
-    chatId,
-    el,
-    chatContainer,
-    own,
-    original,
-    translated,
-    fromLang,
-    provider,
-    imageUrl,
-    imageDataUrl
-  }) {
-    if (!isWebhookActiveHere() || !chatId || !hash) return;
-    if (inFlightWebhookHashes.has(hash)) return;
-    inFlightWebhookHashes.add(hash);
+  async function dispatchWebhookBatch(chatId, chatContainer, preparedItems) {
+    if (!isWebhookActiveHere() || !chatId || preparedItems.length === 0) return;
+
+    const batch = preparedItems.filter((it) => it.hash && !inFlightWebhookHashes.has(it.hash));
+    if (batch.length === 0) return;
+    for (const it of batch) inFlightWebhookHashes.add(it.hash);
 
     try {
-      const beforeLedger = await readMergedLedger();
-      const beforeKnown = new Set(beforeLedger.chats[chatId]?.hashes || []);
-      if (beforeKnown.has(hash)) return;
-
+      // If Backup device, wait ONCE for the whole batch (never once per message!),
+      // then re-check chrome.storage.sync to skip anything Primary already sent.
       if (settings.webhookRole === "backup") {
+        stats.webhookStatus = `Backup waiting 15s (${batch.length} msg${batch.length > 1 ? "s" : ""})…`;
         await new Promise((r) => setTimeout(r, BACKUP_DELAY_MS));
         if (!isWebhookActiveHere()) return;
-        const afterLedger = await readMergedLedger();
-        const afterKnown = new Set(afterLedger.chats[chatId]?.hashes || []);
-        if (afterKnown.has(hash)) return;
       }
 
-      const chatTitle = getChatPeerLabel(chatContainer);
-      const sender = own ? "You" : getRowSenderLabel(el, chatContainer);
+      const freshLedger = await readMergedLedger();
+      const freshKnown = new Set(freshLedger.chats[chatId]?.hashes || []);
+      const remaining = batch.filter((it) => !freshKnown.has(it.hash));
+      if (remaining.length === 0) {
+        stats.webhookStatus = "Synced (already sent by other device)";
+        return;
+      }
 
       const res = await sendRuntimeMessage({
         type: "IT_WEBHOOK_SEND",
         payload: {
           webhookUrl: settings.webhookUrl,
-          data: {
-            chatTitle,
-            sender,
-            own,
-            original: original || "",
-            translated: translated || null,
-            fromLang: fromLang || null,
-            toLang: settings.targetLang || "en",
-            provider: provider || null,
-            imageUrl: imageUrl || null,
-            imageDataUrl: imageDataUrl || null
-          }
+          items: remaining
         }
       });
 
-      if (res?.ok) {
-        await recordHashesToLedger(chatId, [hash]);
-        stats.webhookSentCount += 1;
-        stats.webhookStatus = `Last sent: ${sender}`;
-      } else {
+      const sentHashes = Array.isArray(res?.sentHashes) ? res.sentHashes : [];
+      if (sentHashes.length > 0) {
+        await recordHashesToLedger(chatId, sentHashes);
+        stats.webhookSentCount += sentHashes.length;
+        const lastSender = remaining[Math.min(sentHashes.length - 1, remaining.length - 1)]?.sender || "";
+        stats.webhookStatus = `Last sent: ${lastSender} (${stats.webhookSentCount} total)`;
+      } else if (!res?.ok) {
         stats.webhookStatus = `Webhook error: ${res?.error || "failed"}`;
         console.debug("[InstaTranslate] webhook failed:", res);
       }
     } finally {
-      inFlightWebhookHashes.delete(hash);
+      for (const it of batch) inFlightWebhookHashes.delete(it.hash);
     }
   }
 
-  // Single unified webhook sync loop — handles first-time seeding, 3-day catch-up,
-  // live received messages, live own ("You") messages, and chat images with zero isLive races!
+  // Single unified webhook sync loop — translates missed items in parallel and sends
+  // up to 10 embeds per Discord POST so catch-up finishes in ~1 second!
   async function syncWebhooksForChat(chatContainer) {
     currentChatId = Core.getChatIdFromUrl(location.href);
     const chatId = currentChatId;
@@ -1004,7 +993,6 @@
       const initialized = Boolean(chatEntry?.init);
       const knownHashes = new Set(chatEntry?.hashes || []);
 
-      // First time webhook ever sees this chat -> seed visible history without spamming Discord
       if (!initialized) {
         await recordHashesToLedger(chatId, items.map((it) => it.hash));
         visitedChatsThisSession.add(chatId);
@@ -1012,7 +1000,6 @@
         return;
       }
 
-      // If catch-up is OFF and this is the first pass after opening this chat, seed silently
       if (settings.webhookCatchUp === false && !visitedChatsThisSession.has(chatId)) {
         await recordHashesToLedger(chatId, items.map((it) => it.hash));
         visitedChatsThisSession.add(chatId);
@@ -1034,50 +1021,68 @@
         return;
       }
 
-      for (const item of toSend) {
-        if (Core.getChatIdFromUrl(location.href) !== chatId || !isWebhookActiveHere()) break;
+      const chatTitle = getChatPeerLabel(chatContainer);
 
-        if (item.kind === "image") {
-          await dispatchWebhookItem({
-            hash: item.hash,
-            chatId,
-            el: item.el,
-            chatContainer,
-            own: item.own,
-            original: "",
-            translated: null,
-            imageUrl: item.imageUrl,
-            imageDataUrl: item.imageDataUrl
-          });
-          continue;
-        }
+      // Translate any untranslated items in parallel chunks of 6 for fast catch-up
+      const prepared = new Array(toSend.length);
+      const CONCURRENCY = 6;
+      for (let i = 0; i < toSend.length; i += CONCURRENCY) {
+        const slice = toSend.slice(i, i + CONCURRENCY);
+        await Promise.all(
+          slice.map(async (item, offset) => {
+            const idx = i + offset;
+            const sender = item.own ? "You" : getRowSenderLabel(item.el, chatContainer);
 
-        const st = processedNodes.get(item.el);
-        let translated = st?.translated || null;
-        let fromLang = st?.from || null;
-        let provider = st?.provider || null;
+            if (item.kind === "image") {
+              prepared[idx] = {
+                hash: item.hash,
+                chatTitle,
+                sender,
+                own: item.own,
+                original: "",
+                translated: null,
+                fromLang: null,
+                toLang: settings.targetLang || "en",
+                provider: null,
+                imageUrl: item.imageUrl,
+                imageDataUrl: item.imageDataUrl
+              };
+              return;
+            }
 
-        if (!translated && Core.isWorthTranslating(item.text)) {
-          const res = await translateMessage(item.text);
-          if (res.ok) {
-            translated = res.text;
-            fromLang = res.from || null;
-            provider = res.provider || null;
-          }
-        }
+            const st = processedNodes.get(item.el);
+            let translated = st?.translated || null;
+            let fromLang = st?.from || null;
+            let provider = st?.provider || null;
 
-        await dispatchWebhookItem({
-          hash: item.hash,
-          chatId,
-          el: item.el,
-          chatContainer,
-          own: item.own,
-          original: item.text,
-          translated,
-          fromLang,
-          provider
-        });
+            if (!translated && Core.isWorthTranslating(item.text)) {
+              const res = await translateMessage(item.text);
+              if (res.ok) {
+                translated = res.text;
+                fromLang = res.from || null;
+                provider = res.provider || null;
+              }
+            }
+
+            prepared[idx] = {
+              hash: item.hash,
+              chatTitle,
+              sender,
+              own: item.own,
+              original: item.text,
+              translated,
+              fromLang,
+              toLang: settings.targetLang || "en",
+              provider,
+              imageUrl: null,
+              imageDataUrl: null
+            };
+          })
+        );
       }
+
+      if (Core.getChatIdFromUrl(location.href) !== chatId || !isWebhookActiveHere()) return;
+      await dispatchWebhookBatch(chatId, chatContainer, prepared.filter(Boolean));
     } finally {
       webhookSyncBusy = false;
       if (webhookSyncPending) {

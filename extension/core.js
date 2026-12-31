@@ -172,7 +172,7 @@
     }
   }
 
-  function buildDiscordWebhookPayload({
+  function buildDiscordEmbed({
     chatTitle,
     sender,
     own,
@@ -230,10 +230,58 @@
       embed.image = { url: `attachment://${attachmentName}` };
     }
 
+    return embed;
+  }
+
+  function estimateEmbedChars(embed) {
+    let n = (embed.author?.name?.length || 0) + (embed.description?.length || 0) + (embed.footer?.text?.length || 0);
+    if (Array.isArray(embed.fields)) {
+      for (const f of embed.fields) {
+        n += (f.name?.length || 0) + (f.value?.length || 0);
+      }
+    }
+    return n;
+  }
+
+  function buildDiscordWebhookPayload(itemOrList) {
+    const list = Array.isArray(itemOrList) ? itemOrList : [itemOrList];
     return {
       allowed_mentions: { parse: [] },
-      embeds: [embed]
+      embeds: list.map((item) => buildDiscordEmbed(item || {}))
     };
+  }
+
+  // Group chronological webhook items into fast Discord POST chunks:
+  // - Consecutive text items batch up to 10 embeds (and <= 5200 chars total, safely under Discord's 6000-char limit)
+  // - Image items stay in their own single-item chunk so their file attachment stays in exact chronological order
+  function chunkWebhookItems(items, maxEmbeds = 10, maxChars = 5200) {
+    const chunks = [];
+    let current = [];
+    let currentChars = 0;
+
+    const flush = () => {
+      if (current.length > 0) {
+        chunks.push(current);
+        current = [];
+        currentChars = 0;
+      }
+    };
+
+    for (const item of items || []) {
+      if (item.imageUrl || item.imageDataUrl) {
+        flush();
+        chunks.push([item]);
+        continue;
+      }
+      const chars = estimateEmbedChars(buildDiscordEmbed(item));
+      if (current.length >= maxEmbeds || (current.length > 0 && currentChars + chars > maxChars)) {
+        flush();
+      }
+      current.push(item);
+      currentChars += chars;
+    }
+    flush();
+    return chunks;
   }
 
   function getChatIdFromUrl(urlString) {
@@ -343,7 +391,9 @@
     escapeDiscordMarkdown,
     extractInstagramHandleFromHref,
     stableMediaKey,
+    buildDiscordEmbed,
     buildDiscordWebhookPayload,
+    chunkWebhookItems,
     fnv1aHash,
     makeWebhookFingerprint,
     selectCatchUpMessages,

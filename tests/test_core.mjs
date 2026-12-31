@@ -147,3 +147,25 @@ test("buildDiscordWebhookPayload embeds image file attachment cleanly without du
   assert.equal(payload.embeds[0].description, undefined);
   assert.equal(payload.embeds[0].fields, undefined);
 });
+
+test("chunkWebhookItems batches up to 10 text embeds while keeping images in chronological order", () => {
+  const items = [
+    { hash: "1", sender: "@a", own: false, original: "msg 1" },
+    { hash: "2", sender: "You", own: true, original: "msg 2" },
+    { hash: "3", sender: "@a", own: false, original: "", imageUrl: "https://cdn.example/a.jpg" },
+    { hash: "4", sender: "You", own: true, original: "msg 4" },
+    { hash: "5", sender: "@a", own: false, original: "msg 5" }
+  ];
+  const chunks = Core.chunkWebhookItems(items, 10, 5200);
+  assert.equal(chunks.length, 3);
+  assert.deepEqual(chunks[0].map((x) => x.hash), ["1", "2"]);
+  assert.deepEqual(chunks[1].map((x) => x.hash), ["3"]);
+  assert.deepEqual(chunks[2].map((x) => x.hash), ["4", "5"]);
+
+  // 12 text messages split cleanly into [10, 2]
+  const twelve = Array.from({ length: 12 }, (_, i) => ({ hash: `m${i}`, sender: "You", own: true, original: `hi ${i}` }));
+  const split = Core.chunkWebhookItems(twelve, 10, 5200);
+  assert.equal(split.length, 2);
+  assert.equal(split[0].length, 10);
+  assert.equal(split[1].length, 2);
+});

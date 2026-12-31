@@ -272,7 +272,7 @@ async function drainWebhookQueue() {
       }
       job.resolve(result);
       if (webhookQueue.length > 0) {
-        await sleep(450);
+        await sleep(250);
       }
     }
   } finally {
@@ -298,8 +298,55 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   }
 
   if (message.type === "IT_WEBHOOK_SEND") {
-    const { webhookUrl, data } = message.payload || {};
+    const { webhookUrl, data, items } = message.payload || {};
     (async () => {
+      // Fast batched path (up to 10 embeds per POST, preserving exact chronological order with images)
+      if (Array.isArray(items) && items.length > 0) {
+        const chunks = Core.chunkWebhookItems(items);
+        const sentHashes = [];
+        let lastError = null;
+
+        for (const chunk of chunks) {
+          if (chunk.length === 1 && (chunk[0].imageUrl || chunk[0].imageDataUrl)) {
+            const d = chunk[0];
+            const fileAttachment = await resolveImageAttachment({
+              imageUrl: d.imageUrl,
+              imageDataUrl: d.imageDataUrl
+            });
+            if (!fileAttachment && !d.original) continue;
+            const body = Core.buildDiscordWebhookPayload({
+              ...d,
+              attachmentName: fileAttachment?.filename || null
+            });
+            const res = await enqueueDiscordWebhook(webhookUrl, body, fileAttachment);
+            if (res?.ok) {
+              if (d.hash) sentHashes.push(d.hash);
+            } else {
+              lastError = res?.error || "Webhook failed";
+              break;
+            }
+          } else {
+            const body = Core.buildDiscordWebhookPayload(chunk);
+            const res = await enqueueDiscordWebhook(webhookUrl, body, null);
+            if (res?.ok) {
+              for (const d of chunk) {
+                if (d.hash) sentHashes.push(d.hash);
+              }
+            } else {
+              lastError = res?.error || "Webhook failed";
+              break;
+            }
+          }
+        }
+
+        return {
+          ok: sentHashes.length > 0 || !lastError,
+          sentHashes,
+          error: lastError
+        };
+      }
+
+      // Single-item path
       const d = data || {};
       let fileAttachment = null;
       if (d.imageUrl || d.imageDataUrl) {
@@ -307,7 +354,6 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
           imageUrl: d.imageUrl,
           imageDataUrl: d.imageDataUrl
         });
-        // If this was an image-only webhook and we couldn't fetch the image, skip empty embed
         if (!fileAttachment && !d.original) {
           return { ok: false, error: "Image fetch failed" };
         }
