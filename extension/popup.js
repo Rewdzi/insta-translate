@@ -108,8 +108,9 @@
           return;
         }
         const via = res.lastProvider ? ` via ${res.lastProvider}` : "";
+        const wh = res.webhookStatus && res.webhookStatus !== "Off" ? ` • Webhook: ${res.webhookStatus}` : "";
         setBanner(
-          `Active • ${res.candidatesFound} msgs scanned • ${res.translatedCount} translated${via}`,
+          `Active • ${res.candidatesFound} msgs • ${res.translatedCount} translated${via}${wh}`,
           "ok"
         );
       });

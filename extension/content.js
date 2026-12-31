@@ -12,17 +12,16 @@
   let settings = { ...Core.DEFAULT_SETTINGS };
   let currentUrl = location.href;
   let currentChatId = Core.getChatIdFromUrl(location.href);
-  let chatReadyAt = Date.now() + 2000;
   let detectedPeerLang = null;
 
   let processedNodes = new WeakMap();
-  let processedImages = new WeakSet();
   let stateByButton = new WeakMap();
   const inFlightWebhookHashes = new Set();
   const localTranslators = new Map();
   let localDetectorPromise = null;
-  let catchUpDoneForChat = null;
-  let catchUpTimer = null;
+  let webhookSyncBusy = false;
+  let webhookSyncPending = false;
+  const visitedChatsThisSession = new Set();
   let ledgerWriteChain = Promise.resolve();
 
   const stats = {
@@ -30,7 +29,9 @@
     candidatesFound: 0,
     translatedCount: 0,
     lastProvider: "",
-    lastError: ""
+    lastError: "",
+    webhookSentCount: 0,
+    webhookStatus: ""
   };
 
   function withTimeout(promise, ms = 4000) {
@@ -660,9 +661,21 @@
   }
 
   function isWebhookActiveHere() {
-    if (!settings.webhookEnabled) return false;
-    if (!Core.normalizeDiscordWebhookUrl(settings.webhookUrl)) return false;
-    if (settings.webhookScope === "current" && settings.webhookChatId && settings.webhookChatId !== currentChatId) {
+    if (!settings.webhookEnabled) {
+      stats.webhookStatus = "Off";
+      return false;
+    }
+    if (!Core.normalizeDiscordWebhookUrl(settings.webhookUrl)) {
+      stats.webhookStatus = "Invalid webhook URL";
+      return false;
+    }
+    const chatId = Core.getChatIdFromUrl(location.href);
+    if (!chatId) {
+      stats.webhookStatus = "Open a chat thread";
+      return false;
+    }
+    if (settings.webhookScope === "current" && settings.webhookChatId && settings.webhookChatId !== chatId) {
+      stats.webhookStatus = `Pinned to another chat (${settings.webhookChatId.slice(0, 8)}…)`;
       return false;
     }
     return true;
@@ -755,7 +768,7 @@
     if (!img.complete || img.naturalWidth === 0) {
       if (!img.dataset.itImgWait) {
         img.dataset.itImgWait = "1";
-        img.addEventListener("load", () => scheduleScan(true), { once: true });
+        img.addEventListener("load", () => scheduleScan(), { once: true });
       }
       return false;
     }
@@ -830,6 +843,8 @@
   function isRealChatMessage(el, bubbleEl, text) {
     const trimmed = String(text || "").trim();
     if (!trimmed || UI_META_RE.test(trimmed)) return false;
+    // If our translate button attached to this message, it is guaranteed to be a real chat bubble
+    if (processedNodes.get(el)?.btn) return true;
     // Accept either a distinct styled bubble ancestor OR el itself styled as a bubble (common on IG sent messages!)
     if (bubbleEl !== el) return true;
     const style = getComputedStyle(el);
@@ -899,24 +914,6 @@
     return items;
   }
 
-  function findPrecedingBubbleText(targetNode, chatContainer) {
-    const nodes = findMessageNodes(chatContainer).filter((el) => {
-      const bubbleEl = findBubbleHost(el, chatContainer);
-      return isRealChatMessage(el, bubbleEl, getOriginalMessageText(el));
-    });
-    let prev = "";
-    for (const el of nodes) {
-      if (el === targetNode) return prev;
-      const pos = el.compareDocumentPosition(targetNode);
-      if (pos & Node.DOCUMENT_POSITION_FOLLOWING) {
-        prev = getOriginalMessageText(el);
-      } else {
-        break;
-      }
-    }
-    return prev;
-  }
-
   async function dispatchWebhookItem({
     hash,
     chatId,
@@ -971,149 +968,127 @@
 
       if (res?.ok) {
         await recordHashesToLedger(chatId, [hash]);
+        stats.webhookSentCount += 1;
+        stats.webhookStatus = `Last sent: ${sender}`;
+      } else {
+        stats.webhookStatus = `Webhook error: ${res?.error || "failed"}`;
+        console.debug("[InstaTranslate] webhook failed:", res);
       }
     } finally {
       inFlightWebhookHashes.delete(hash);
     }
   }
 
-  async function maybeSendLiveImageWebhook(img, chatContainer) {
-    if (!isWebhookActiveHere() || settings.webhookImages === false || !currentChatId) return;
-    if (catchUpDoneForChat !== currentChatId) return;
-    if (processedImages.has(img)) return;
-    processedImages.add(img);
-
-    const own = detectIsOwnMessage(img, chatContainer);
-    const prevText = findPrecedingBubbleText(img, chatContainer);
-    const imgData = await prepareImageWebhookData(img, currentChatId, own, prevText);
-    if (!imgData) return;
-
-    await dispatchWebhookItem({
-      hash: imgData.hash,
-      chatId: currentChatId,
-      el: img,
-      chatContainer,
-      own,
-      original: "",
-      translated: null,
-      imageUrl: imgData.imageUrl,
-      imageDataUrl: imgData.imageDataUrl
-    });
-  }
-
-  async function maybeSendLiveWebhook({ el, chatContainer, own, original, translated, fromLang, provider }) {
-    if (!isWebhookActiveHere() || !currentChatId) return;
-    if (catchUpDoneForChat !== currentChatId) return;
-    const prevText = findPrecedingBubbleText(el, chatContainer);
-    const hash = Core.makeWebhookFingerprint({
-      chatId: currentChatId,
-      own,
-      text: original,
-      prevText
-    });
-    await dispatchWebhookItem({
-      hash,
-      chatId: currentChatId,
-      el,
-      chatContainer,
-      own,
-      original,
-      translated,
-      fromLang,
-      provider
-    });
-  }
-
-  async function runCatchUpForChat(chatContainer) {
+  // Single unified webhook sync loop — handles first-time seeding, 3-day catch-up,
+  // live received messages, live own ("You") messages, and chat images with zero isLive races!
+  async function syncWebhooksForChat(chatContainer) {
+    currentChatId = Core.getChatIdFromUrl(location.href);
     const chatId = currentChatId;
-    if (!chatId || !isWebhookActiveHere() || catchUpDoneForChat === chatId) return;
+    if (!chatId || !chatContainer?.isConnected || !isWebhookActiveHere()) return;
 
-    const items = await collectVisibleChatItems(chatContainer);
-    if (items.length === 0) return;
-
-    catchUpDoneForChat = chatId;
-    for (const item of items) {
-      if (item.kind === "image") processedImages.add(item.el);
-    }
-
-    const ledger = await readMergedLedger();
-    const chatEntry = ledger.chats[chatId];
-    const initialized = Boolean(chatEntry?.init);
-    const knownHashes = new Set(chatEntry?.hashes || []);
-
-    const { toSend, seedHashes } = Core.selectCatchUpMessages(items, knownHashes, {
-      initialized,
-      maxItems: 40
-    });
-
-    if (seedHashes.length > 0) {
-      await recordHashesToLedger(chatId, seedHashes);
+    if (webhookSyncBusy) {
+      webhookSyncPending = true;
       return;
     }
 
-    if (settings.webhookCatchUp === false) {
-      await recordHashesToLedger(chatId, items.map((it) => it.hash));
-      return;
-    }
+    webhookSyncBusy = true;
+    try {
+      const items = await collectVisibleChatItems(chatContainer);
+      if (items.length === 0) {
+        stats.webhookStatus = "Waiting for messages…";
+        return;
+      }
 
-    for (const item of toSend) {
-      if (currentChatId !== chatId || !isWebhookActiveHere()) break;
-      if (item.kind === "image") {
+      const ledger = await readMergedLedger();
+      const chatEntry = ledger.chats[chatId];
+      const initialized = Boolean(chatEntry?.init);
+      const knownHashes = new Set(chatEntry?.hashes || []);
+
+      // First time webhook ever sees this chat -> seed visible history without spamming Discord
+      if (!initialized) {
+        await recordHashesToLedger(chatId, items.map((it) => it.hash));
+        visitedChatsThisSession.add(chatId);
+        stats.webhookStatus = `Ready (seeded ${items.length} existing msgs)`;
+        return;
+      }
+
+      // If catch-up is OFF and this is the first pass after opening this chat, seed silently
+      if (settings.webhookCatchUp === false && !visitedChatsThisSession.has(chatId)) {
+        await recordHashesToLedger(chatId, items.map((it) => it.hash));
+        visitedChatsThisSession.add(chatId);
+        stats.webhookStatus = "Ready (live only)";
+        return;
+      }
+
+      visitedChatsThisSession.add(chatId);
+
+      const { toSend } = Core.selectCatchUpMessages(items, knownHashes, {
+        initialized: true,
+        maxItems: 40
+      });
+
+      if (toSend.length === 0) {
+        if (!stats.webhookStatus || stats.webhookStatus.startsWith("Waiting")) {
+          stats.webhookStatus = `Active (${stats.webhookSentCount} sent)`;
+        }
+        return;
+      }
+
+      for (const item of toSend) {
+        if (Core.getChatIdFromUrl(location.href) !== chatId || !isWebhookActiveHere()) break;
+
+        if (item.kind === "image") {
+          await dispatchWebhookItem({
+            hash: item.hash,
+            chatId,
+            el: item.el,
+            chatContainer,
+            own: item.own,
+            original: "",
+            translated: null,
+            imageUrl: item.imageUrl,
+            imageDataUrl: item.imageDataUrl
+          });
+          continue;
+        }
+
+        const st = processedNodes.get(item.el);
+        let translated = st?.translated || null;
+        let fromLang = st?.from || null;
+        let provider = st?.provider || null;
+
+        if (!translated && Core.isWorthTranslating(item.text)) {
+          const res = await translateMessage(item.text);
+          if (res.ok) {
+            translated = res.text;
+            fromLang = res.from || null;
+            provider = res.provider || null;
+          }
+        }
+
         await dispatchWebhookItem({
           hash: item.hash,
           chatId,
           el: item.el,
           chatContainer,
           own: item.own,
-          original: "",
-          translated: null,
-          imageUrl: item.imageUrl,
-          imageDataUrl: item.imageDataUrl
+          original: item.text,
+          translated,
+          fromLang,
+          provider
         });
-        continue;
       }
-
-      const st = processedNodes.get(item.el);
-      let translated = st?.translated || null;
-      let fromLang = null;
-      let provider = st?.provider || null;
-
-      if (!translated && Core.isWorthTranslating(item.text)) {
-        const res = await translateMessage(item.text);
-        if (res.ok) {
-          translated = res.text;
-          fromLang = res.from || null;
-          provider = res.provider || null;
-        }
+    } finally {
+      webhookSyncBusy = false;
+      if (webhookSyncPending) {
+        webhookSyncPending = false;
+        const freshContainer = findChatContainer();
+        if (freshContainer) syncWebhooksForChat(freshContainer);
       }
-
-      await dispatchWebhookItem({
-        hash: item.hash,
-        chatId,
-        el: item.el,
-        chatContainer,
-        own: item.own,
-        original: item.text,
-        translated,
-        fromLang,
-        provider
-      });
     }
   }
 
-  function scheduleCatchUp(chatContainer) {
-    if (!currentChatId || !isWebhookActiveHere() || catchUpDoneForChat === currentChatId) return;
-    // Do not reset once scheduled so typing/hover mutations cannot starve catch-up
-    if (catchUpTimer) return;
-    catchUpTimer = setTimeout(() => {
-      catchUpTimer = null;
-      if (chatContainer?.isConnected) {
-        runCatchUpForChat(chatContainer);
-      }
-    }, 1000);
-  }
-
-  async function processMessageNode(el, chatContainer, isLive) {
+  async function processMessageNode(el, chatContainer) {
     if (!settings.enabled) return;
     const rawText = getCleanText(el);
     if (!rawText) return;
@@ -1125,14 +1100,10 @@
     }
 
     const bubbleEl = findBubbleHost(el, chatContainer);
-    const isRealBubble = isRealChatMessage(el, bubbleEl, rawText);
     const own = detectIsOwnMessage(bubbleEl, chatContainer);
 
     if (!Core.isWorthTranslating(rawText)) {
       processedNodes.set(el, { original: rawText, skipped: true });
-      if (isLive && isRealBubble && isWebhookActiveHere()) {
-        maybeSendLiveWebhook({ el, chatContainer, own, original: rawText, translated: null });
-      }
       return;
     }
 
@@ -1140,6 +1111,7 @@
       original: rawText,
       originalFragment: cloneChildrenFragment(el),
       translated: null,
+      from: null,
       showingTranslated: false,
       busy: false,
       own,
@@ -1150,23 +1122,9 @@
     processedNodes.set(el, state);
 
     attachTranslateKey(el, bubbleEl, chatContainer, state);
-    const eligibleForWebhook = isRealBubble || Boolean(state.btn);
 
-    if (own) {
-      if (isLive && eligibleForWebhook && isWebhookActiveHere()) {
-        const res = await translateMessage(rawText);
-        maybeSendLiveWebhook({
-          el,
-          chatContainer,
-          own: true,
-          original: rawText,
-          translated: res.ok ? res.text : null,
-          fromLang: res.ok ? res.from : null,
-          provider: res.ok ? res.provider : null
-        });
-      }
-      return;
-    }
+    // Own (sent) messages stay in original text in IG UI (click icon to translate on demand)
+    if (own) return;
 
     state.busy = true;
     renderMessageState(el, bubbleEl, state);
@@ -1180,8 +1138,6 @@
         stats.lastError = res.error || res.reason || "translation failed";
         console.debug("[InstaTranslate] failed:", res);
         processedNodes.delete(el);
-      } else if (isLive && isRealBubble) {
-        maybeSendLiveWebhook({ el, chatContainer, own: false, original: rawText, translated: null });
       }
       renderMessageState(el, bubbleEl, state);
       return;
@@ -1196,25 +1152,15 @@
     stats.lastError = "";
 
     state.translated = res.text;
+    state.from = res.from || null;
     state.provider = res.provider;
     state.showingTranslated = true;
 
     renderMessageState(el, bubbleEl, state);
-
-    if (isLive) {
-      maybeSendLiveWebhook({
-        el,
-        chatContainer,
-        own: false,
-        original: rawText,
-        translated: res.text,
-        fromLang: res.from,
-        provider: res.provider
-      });
-    }
   }
 
   let scanTimer = null;
+  let webhookSyncTimer = null;
   const uiController = UI
     ? UI.createUIController({
         getSettings: () => settings,
@@ -1226,42 +1172,49 @@
         getChatId: () => Core.getChatIdFromUrl(location.href),
         triggerRescan: () => {
           restoreAllToOriginal();
-          scheduleScan(false);
+          scheduleScan();
         },
         sendWebhookTest: (webhookUrl) =>
           sendRuntimeMessage({ type: "IT_WEBHOOK_TEST", payload: { webhookUrl } })
       })
     : null;
 
-  function scheduleScan(isLive) {
+  function scheduleWebhookSync(delayMs = 450) {
+    if (!Core.isInstagramDirectUrl(location.href)) return;
+    if (webhookSyncTimer) clearTimeout(webhookSyncTimer);
+    webhookSyncTimer = setTimeout(() => {
+      webhookSyncTimer = null;
+      const container = findChatContainer();
+      if (container) syncWebhooksForChat(container);
+    }, delayMs);
+  }
+
+  function scheduleScan() {
     if (!Core.isInstagramDirectUrl(location.href)) {
       uiController?.sync(null);
       return;
     }
+    currentChatId = Core.getChatIdFromUrl(location.href);
     if (scanTimer) clearTimeout(scanTimer);
     scanTimer = setTimeout(() => {
       scanTimer = null;
+      currentChatId = Core.getChatIdFromUrl(location.href);
       const container = findChatContainer();
       stats.chatFound = Boolean(container);
       uiController?.sync(container);
-      if (!settings.enabled || !container) return;
+      if (!container) return;
 
-      const liveNow = isLive && Date.now() >= chatReadyAt;
-      const nodes = findMessageNodes(container);
-      stats.candidatesFound = nodes.length;
-      for (const el of nodes) {
-        processMessageNode(el, container, liveNow);
-      }
-      if (settings.webhookImages !== false && isWebhookActiveHere()) {
-        const imgs = findChatImages(container);
-        if (liveNow && catchUpDoneForChat === currentChatId) {
-          for (const img of imgs) {
-            maybeSendLiveImageWebhook(img, container);
-          }
+      if (settings.enabled) {
+        const nodes = findMessageNodes(container);
+        stats.candidatesFound = nodes.length;
+        for (const el of nodes) {
+          processMessageNode(el, container);
         }
       }
-      if ((nodes.length > 0 || findChatImages(container).length > 0) && isWebhookActiveHere() && catchUpDoneForChat !== currentChatId) {
-        scheduleCatchUp(container);
+
+      if (isWebhookActiveHere()) {
+        // Trigger catch-up / live webhook check slightly after DOM & translations start
+        scheduleWebhookSync(visitedChatsThisSession.has(currentChatId) ? 450 : 1000);
       }
     }, 150);
   }
@@ -1296,19 +1249,17 @@
     if (nextChatId !== currentChatId) {
       currentChatId = nextChatId;
       detectedPeerLang = null;
-      catchUpDoneForChat = null;
-      if (catchUpTimer) {
-        clearTimeout(catchUpTimer);
-        catchUpTimer = null;
+      if (webhookSyncTimer) {
+        clearTimeout(webhookSyncTimer);
+        webhookSyncTimer = null;
       }
-      chatReadyAt = Date.now() + 2000;
       stats.translatedCount = 0;
       stats.candidatesFound = 0;
       stats.lastError = "";
       uiController?.closePopover();
     }
     if (Core.isInstagramDirectUrl(currentUrl)) {
-      scheduleScan(false);
+      scheduleScan();
     } else {
       uiController?.sync(null);
     }
@@ -1328,7 +1279,7 @@
     }
     if (message.type === "IT_RESCAN") {
       restoreAllToOriginal();
-      scheduleScan(false);
+      scheduleScan();
       sendResponse({ ok: true });
       return false;
     }
@@ -1338,26 +1289,32 @@
   chrome.storage.local.get(Core.DEFAULT_SETTINGS, (stored) => {
     settings = { ...Core.DEFAULT_SETTINGS, ...stored };
     if (Core.isInstagramDirectUrl(location.href)) {
-      scheduleScan(false);
-      setTimeout(() => scheduleScan(false), 1200);
-      setTimeout(() => scheduleScan(false), 2800);
+      scheduleScan();
+      setTimeout(() => scheduleScan(), 1200);
+      setTimeout(() => scheduleScan(), 2800);
     }
   });
 
   chrome.storage.onChanged.addListener((changes, area) => {
     if (area !== "local") return;
+    let settingsChanged = false;
     const prevLang = settings.targetLang;
     const prevProvider = settings.provider;
     for (const [k, v] of Object.entries(changes)) {
+      // Ignore ledger writes so saving sent hashes never re-triggers scan loops
+      if (!(k in Core.DEFAULT_SETTINGS)) continue;
       settings[k] = v.newValue;
+      settingsChanged = true;
     }
+    if (!settingsChanged) return;
+
     if (!settings.enabled) {
       restoreAllToOriginal();
     } else if (Core.isInstagramDirectUrl(location.href)) {
       if (settings.targetLang !== prevLang || settings.provider !== prevProvider) {
         restoreAllToOriginal();
       }
-      scheduleScan(false);
+      scheduleScan();
     }
     uiController?.refreshIcons();
   });
@@ -1408,9 +1365,16 @@
         if (settings.enabled) nudgeRowHoverToolbars(m.target);
       }
     }
-    if (shouldScan) scheduleScan(true);
+    if (shouldScan) scheduleScan();
   });
 
   observer.observe(document.body, { childList: true, subtree: true });
   setInterval(handleUrlChange, 600);
+  // Safety heartbeat: ensures newly sent/received messages are caught even if Instagram mutates text in place
+  setInterval(() => {
+    if (Core.isInstagramDirectUrl(location.href) && isWebhookActiveHere()) {
+      const container = findChatContainer();
+      if (container) syncWebhooksForChat(container);
+    }
+  }, 2500);
 })();

@@ -493,8 +493,12 @@
 
       const s = getSettings();
       const chatId = getChatId();
+      const liveStats = getStats();
 
-      const statusLine = el("div", { className: "it-pop-status", textContent: "" });
+      const statusLine = el("div", {
+        className: "it-pop-status",
+        textContent: liveStats?.webhookStatus || ""
+      });
 
       const urlInput = el("input", {
         type: "password",
