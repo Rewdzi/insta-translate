@@ -146,6 +146,13 @@ async function handleTranslate({ text, targetLang, provider, deeplApiKey }) {
   return result;
 }
 
+const webhookQueue = [];
+let webhookDraining = false;
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 async function postDiscordWebhook(webhookUrl, payload) {
   const normalized = Core.normalizeDiscordWebhookUrl(webhookUrl);
   if (!normalized) {
@@ -178,6 +185,42 @@ async function postDiscordWebhook(webhookUrl, payload) {
   return { ok: true, status: res.status };
 }
 
+async function drainWebhookQueue() {
+  if (webhookDraining) return;
+  webhookDraining = true;
+  try {
+    while (webhookQueue.length > 0) {
+      const job = webhookQueue.shift();
+      let result = { ok: false, error: "Failed" };
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        try {
+          result = await postDiscordWebhook(job.webhookUrl, job.payload);
+        } catch (err) {
+          result = { ok: false, error: String(err?.message || err) };
+        }
+        if (result.rateLimited) {
+          await sleep(Math.min(10000, Math.max(500, result.retryAfterMs || 1500)));
+          continue;
+        }
+        break;
+      }
+      job.resolve(result);
+      if (webhookQueue.length > 0) {
+        await sleep(450);
+      }
+    }
+  } finally {
+    webhookDraining = false;
+  }
+}
+
+function enqueueDiscordWebhook(webhookUrl, payload) {
+  return new Promise((resolve) => {
+    webhookQueue.push({ webhookUrl, payload, resolve });
+    drainWebhookQueue();
+  });
+}
+
 chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   if (!message || typeof message.type !== "string") return false;
 
@@ -191,7 +234,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   if (message.type === "IT_WEBHOOK_SEND") {
     const { webhookUrl, data } = message.payload || {};
     const body = Core.buildDiscordWebhookPayload(data || {});
-    postDiscordWebhook(webhookUrl, body)
+    enqueueDiscordWebhook(webhookUrl, body)
       .then(sendResponse)
       .catch((err) => sendResponse({ ok: false, error: String(err?.message || err) }));
     return true;

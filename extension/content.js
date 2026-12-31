@@ -6,6 +6,8 @@
   if (!Core) return;
 
   const SVG_NS = "http://www.w3.org/2000/svg";
+  const LEDGER_KEY = "it_wh_ledger_v1";
+  const BACKUP_DELAY_MS = 15000;
 
   let settings = { ...Core.DEFAULT_SETTINGS };
   let currentUrl = location.href;
@@ -15,9 +17,12 @@
 
   let processedNodes = new WeakMap();
   let stateByButton = new WeakMap();
-  const sentWebhookKeys = new Set();
+  const inFlightWebhookHashes = new Set();
   const localTranslators = new Map();
   let localDetectorPromise = null;
+  let catchUpDoneForChat = null;
+  let catchUpTimer = null;
+  let ledgerWriteChain = Promise.resolve();
 
   const stats = {
     chatFound: false,
@@ -662,35 +667,249 @@
     return true;
   }
 
-  function maybeSendWebhook({ el, chatContainer, own, original, translated, fromLang, provider }) {
-    if (!isWebhookActiveHere()) return;
-
-    const dedupeKey = `${currentChatId || ""}|${own ? "you" : "peer"}|${original}`;
-    if (sentWebhookKeys.has(dedupeKey)) return;
-    sentWebhookKeys.add(dedupeKey);
-    if (sentWebhookKeys.size > 400) {
-      sentWebhookKeys.delete(sentWebhookKeys.values().next().value);
-    }
-
-    const chatTitle = getChatPeerLabel(chatContainer);
-    const sender = own ? "You" : getRowSenderLabel(el, chatContainer);
-
-    sendRuntimeMessage({
-      type: "IT_WEBHOOK_SEND",
-      payload: {
-        webhookUrl: settings.webhookUrl,
-        data: {
-          chatTitle,
-          sender,
-          own,
-          original,
-          translated: translated || null,
-          fromLang: fromLang || null,
-          toLang: settings.targetLang || "en",
-          provider: provider || null
-        }
+  function storageGet(area, key) {
+    return new Promise((resolve) => {
+      try {
+        area.get(key, (res) => {
+          if (chrome.runtime.lastError) resolve({});
+          else resolve(res || {});
+        });
+      } catch {
+        resolve({});
       }
     });
+  }
+
+  function storageSet(area, obj) {
+    return new Promise((resolve) => {
+      try {
+        area.set(obj, () => resolve());
+      } catch {
+        resolve();
+      }
+    });
+  }
+
+  function mergeLedgers(a, b) {
+    const out = { v: 1, chats: {} };
+    for (const src of [a, b]) {
+      const chats = src && typeof src === "object" && src.chats && typeof src.chats === "object" ? src.chats : {};
+      for (const [id, entry] of Object.entries(chats)) {
+        if (!entry || typeof entry !== "object") continue;
+        const prev = out.chats[id] || { init: 1, at: 0, hashes: [] };
+        const combined = [...prev.hashes, ...(Array.isArray(entry.hashes) ? entry.hashes : [])];
+        out.chats[id] = {
+          init: 1,
+          at: Math.max(prev.at, Number(entry.at) || 0),
+          hashes: [...new Set(combined)]
+        };
+      }
+    }
+    return Core.pruneWebhookLedger(out);
+  }
+
+  async function readMergedLedger() {
+    const [localObj, syncObj] = await Promise.all([
+      storageGet(chrome.storage.local, LEDGER_KEY),
+      chrome.storage.sync ? storageGet(chrome.storage.sync, LEDGER_KEY) : Promise.resolve({})
+    ]);
+    return mergeLedgers(localObj[LEDGER_KEY], syncObj[LEDGER_KEY]);
+  }
+
+  function recordHashesToLedger(chatId, newHashes) {
+    if (!chatId) return Promise.resolve();
+    ledgerWriteChain = ledgerWriteChain.then(async () => {
+      const ledger = await readMergedLedger();
+      const prev = ledger.chats[chatId] || { init: 1, at: 0, hashes: [] };
+      ledger.chats[chatId] = {
+        init: 1,
+        at: Date.now(),
+        hashes: [...new Set([...prev.hashes, ...newHashes])]
+      };
+      const pruned = Core.pruneWebhookLedger(ledger);
+      await storageSet(chrome.storage.local, { [LEDGER_KEY]: pruned });
+      if (chrome.storage.sync) {
+        await storageSet(chrome.storage.sync, { [LEDGER_KEY]: pruned });
+      }
+    }).catch(() => {});
+    return ledgerWriteChain;
+  }
+
+  function getOriginalMessageText(el) {
+    const st = processedNodes.get(el);
+    if (st && typeof st.original === "string") return st.original;
+    return getCleanText(el);
+  }
+
+  function collectVisibleBubbleItems(chatContainer) {
+    const nodes = findMessageNodes(chatContainer);
+    const items = [];
+    let prevText = "";
+    for (const el of nodes) {
+      const bubbleEl = findBubbleHost(el, chatContainer);
+      if (bubbleEl === el) continue; // Only real styled chat bubbles (never timestamps/"Seen")
+      const text = getOriginalMessageText(el);
+      if (!text) continue;
+      const own = detectIsOwnMessage(bubbleEl, chatContainer);
+      const hash = Core.makeWebhookFingerprint({
+        chatId: currentChatId,
+        own,
+        text,
+        prevText
+      });
+      items.push({ el, bubbleEl, own, text, prevText, hash });
+      prevText = text;
+    }
+    return items;
+  }
+
+  function findPrecedingBubbleText(el, chatContainer) {
+    const items = collectVisibleBubbleItems(chatContainer);
+    const idx = items.findIndex((it) => it.el === el);
+    return idx > 0 ? items[idx - 1].text : "";
+  }
+
+  async function dispatchWebhookItem({ hash, chatId, el, chatContainer, own, original, translated, fromLang, provider }) {
+    if (!isWebhookActiveHere() || !chatId || !hash) return;
+    if (inFlightWebhookHashes.has(hash)) return;
+    inFlightWebhookHashes.add(hash);
+
+    try {
+      // Check persisted ledger first
+      const beforeLedger = await readMergedLedger();
+      const beforeKnown = new Set(beforeLedger.chats[chatId]?.hashes || []);
+      if (beforeKnown.has(hash)) return;
+
+      // Cross-device dedupe: Backup device waits 15s, then re-checks chrome.storage.sync
+      if (settings.webhookRole === "backup") {
+        await new Promise((r) => setTimeout(r, BACKUP_DELAY_MS));
+        if (!isWebhookActiveHere()) return;
+        const afterLedger = await readMergedLedger();
+        const afterKnown = new Set(afterLedger.chats[chatId]?.hashes || []);
+        if (afterKnown.has(hash)) return;
+      }
+
+      const chatTitle = getChatPeerLabel(chatContainer);
+      const sender = own ? "You" : getRowSenderLabel(el, chatContainer);
+
+      const res = await sendRuntimeMessage({
+        type: "IT_WEBHOOK_SEND",
+        payload: {
+          webhookUrl: settings.webhookUrl,
+          data: {
+            chatTitle,
+            sender,
+            own,
+            original,
+            translated: translated || null,
+            fromLang: fromLang || null,
+            toLang: settings.targetLang || "en",
+            provider: provider || null
+          }
+        }
+      });
+
+      if (res?.ok) {
+        await recordHashesToLedger(chatId, [hash]);
+      }
+    } finally {
+      inFlightWebhookHashes.delete(hash);
+    }
+  }
+
+  async function maybeSendLiveWebhook({ el, chatContainer, own, original, translated, fromLang, provider }) {
+    if (!isWebhookActiveHere() || !currentChatId) return;
+    if (catchUpDoneForChat !== currentChatId) return;
+    const prevText = findPrecedingBubbleText(el, chatContainer);
+    const hash = Core.makeWebhookFingerprint({
+      chatId: currentChatId,
+      own,
+      text: original,
+      prevText
+    });
+    await dispatchWebhookItem({
+      hash,
+      chatId: currentChatId,
+      el,
+      chatContainer,
+      own,
+      original,
+      translated,
+      fromLang,
+      provider
+    });
+  }
+
+  async function runCatchUpForChat(chatContainer) {
+    const chatId = currentChatId;
+    if (!chatId || !isWebhookActiveHere() || catchUpDoneForChat === chatId) return;
+
+    const items = collectVisibleBubbleItems(chatContainer);
+    if (items.length === 0) return;
+
+    catchUpDoneForChat = chatId;
+    const ledger = await readMergedLedger();
+    const chatEntry = ledger.chats[chatId];
+    const initialized = Boolean(chatEntry?.init);
+    const knownHashes = new Set(chatEntry?.hashes || []);
+
+    const { toSend, seedHashes } = Core.selectCatchUpMessages(items, knownHashes, {
+      initialized,
+      maxItems: 40
+    });
+
+    // First time webhook is active in this chat -> seed visible history without spamming Discord
+    if (seedHashes.length > 0) {
+      await recordHashesToLedger(chatId, seedHashes);
+      return;
+    }
+
+    // If catch-up toggle is OFF, record visible messages as seen without sending backlog
+    if (settings.webhookCatchUp === false) {
+      await recordHashesToLedger(chatId, items.map((it) => it.hash));
+      return;
+    }
+
+    // Send missed messages strictly in chronological order (top -> bottom)
+    for (const item of toSend) {
+      if (currentChatId !== chatId || !isWebhookActiveHere()) break;
+      const st = processedNodes.get(item.el);
+      let translated = st?.translated || null;
+      let fromLang = null;
+      let provider = st?.provider || null;
+
+      if (!translated && Core.isWorthTranslating(item.text)) {
+        const res = await translateMessage(item.text);
+        if (res.ok) {
+          translated = res.text;
+          fromLang = res.from || null;
+          provider = res.provider || null;
+        }
+      }
+
+      await dispatchWebhookItem({
+        hash: item.hash,
+        chatId,
+        el: item.el,
+        chatContainer,
+        own: item.own,
+        original: item.text,
+        translated,
+        fromLang,
+        provider
+      });
+    }
+  }
+
+  function scheduleCatchUp(chatContainer) {
+    if (!currentChatId || !isWebhookActiveHere() || catchUpDoneForChat === currentChatId) return;
+    if (catchUpTimer) clearTimeout(catchUpTimer);
+    catchUpTimer = setTimeout(() => {
+      catchUpTimer = null;
+      if (chatContainer?.isConnected) {
+        runCatchUpForChat(chatContainer);
+      }
+    }, 1300);
   }
 
   async function processMessageNode(el, chatContainer, isLive) {
@@ -710,9 +929,8 @@
 
     if (!Core.isWorthTranslating(rawText)) {
       processedNodes.set(el, { original: rawText, skipped: true });
-      // Still forward live chat bubbles (e.g. "ok", "lol", emoji) to webhook if active
       if (isLive && isRealBubble && isWebhookActiveHere()) {
-        maybeSendWebhook({ el, chatContainer, own, original: rawText, translated: null });
+        maybeSendLiveWebhook({ el, chatContainer, own, original: rawText, translated: null });
       }
       return;
     }
@@ -730,14 +948,12 @@
     };
     processedNodes.set(el, state);
 
-    // Place the BetterBLOX translate icon as a flex sibling outside the bubble (never touches bubble overflow!)
     attachTranslateKey(el, bubbleEl, chatContainer, state);
 
-    // Own (sent) messages stay in original text in IG UI, but still forward live to Discord webhook as "You"
     if (own) {
       if (isLive && isRealBubble && isWebhookActiveHere()) {
         const res = await translateMessage(rawText);
-        maybeSendWebhook({
+        maybeSendLiveWebhook({
           el,
           chatContainer,
           own: true,
@@ -750,7 +966,6 @@
       return;
     }
 
-    // Received messages auto-translate immediately
     state.busy = true;
     renderMessageState(el, bubbleEl, state);
 
@@ -764,8 +979,7 @@
         console.debug("[InstaTranslate] failed:", res);
         processedNodes.delete(el);
       } else if (isLive && isRealBubble) {
-        // Received message already in target language -> still forward to Discord webhook with @username
-        maybeSendWebhook({ el, chatContainer, own: false, original: rawText, translated: null });
+        maybeSendLiveWebhook({ el, chatContainer, own: false, original: rawText, translated: null });
       }
       renderMessageState(el, bubbleEl, state);
       return;
@@ -786,7 +1000,7 @@
     renderMessageState(el, bubbleEl, state);
 
     if (isLive) {
-      maybeSendWebhook({
+      maybeSendLiveWebhook({
         el,
         chatContainer,
         own: false,
@@ -836,6 +1050,9 @@
       for (const el of nodes) {
         processMessageNode(el, container, liveNow);
       }
+      if (nodes.length > 0 && isWebhookActiveHere() && catchUpDoneForChat !== currentChatId) {
+        scheduleCatchUp(container);
+      }
     }, 150);
   }
 
@@ -869,6 +1086,11 @@
     if (nextChatId !== currentChatId) {
       currentChatId = nextChatId;
       detectedPeerLang = null;
+      catchUpDoneForChat = null;
+      if (catchUpTimer) {
+        clearTimeout(catchUpTimer);
+        catchUpTimer = null;
+      }
       chatReadyAt = Date.now() + 2000;
       stats.translatedCount = 0;
       stats.candidatesFound = 0;

@@ -84,6 +84,20 @@
         <input id="webhookChatId" type="text" class="input" placeholder="e.g. 1784..." />
       </div>
 
+      <div class="row-between" style="margin-top:8px;">
+        <span class="label" style="margin:0;">Catch up missed messages</span>
+        <label class="switch small">
+          <input type="checkbox" id="webhookCatchUp" />
+          <span class="slider"></span>
+        </label>
+      </div>
+
+      <label class="label" for="webhookRole">Device role (multi-device dedupe)</label>
+      <select id="webhookRole" class="input">
+        <option value="primary">Primary (send immediately)</option>
+        <option value="backup">Backup (wait 15s, skip if synced)</option>
+      </select>
+
       <div class="actions">
         <button id="testWebhook" type="button" class="btn secondary">Send test</button>
         <button id="saveBtn" type="button" class="btn primary">Save</button>

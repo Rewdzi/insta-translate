@@ -560,6 +560,19 @@
         el("span", { className: "it-pop-slider" })
       ]);
 
+      const catchUpInput = el("input", { type: "checkbox" });
+      catchUpInput.checked = s.webhookCatchUp !== false;
+      const catchUpSwitch = el("label", { className: "it-pop-switch" }, [
+        catchUpInput,
+        el("span", { className: "it-pop-slider" })
+      ]);
+
+      const roleSelect = el("select", { className: "it-pop-input" }, [
+        el("option", { value: "primary", textContent: "Primary (send immediately)" }),
+        el("option", { value: "backup", textContent: "Backup (wait 15s, skip if synced)" })
+      ]);
+      roleSelect.value = s.webhookRole || "primary";
+
       const setMsg = (txt, kind = "") => {
         statusLine.textContent = txt;
         statusLine.className = `it-pop-status ${kind ? `it-pop-status--${kind}` : ""}`.trim();
@@ -578,7 +591,9 @@
           webhookEnabled: enabled,
           webhookUrl: url,
           webhookScope: scope,
-          webhookChatId: pinnedId
+          webhookChatId: pinnedId,
+          webhookCatchUp: catchUpInput.checked,
+          webhookRole: roleSelect.value
         });
         refreshHeaderIcons();
         setMsg("Saved.", "ok");
@@ -637,6 +652,12 @@
           el("label", { className: "it-pop-label", textContent: "Forward messages from" }),
           scopeSelect,
           chatIdWrap,
+          el("div", { className: "it-pop-row", style: "margin-top:8px;" }, [
+            el("span", { className: "it-pop-label", style: "margin:0;", textContent: "Catch up missed messages" }),
+            catchUpSwitch
+          ]),
+          el("label", { className: "it-pop-label", textContent: "Device role (multi-device dedupe)" }),
+          roleSelect,
           el("div", { className: "it-pop-actions" }, [testBtn, saveBtn]),
           statusLine
         ])

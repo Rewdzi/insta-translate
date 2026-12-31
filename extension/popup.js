@@ -17,6 +17,8 @@
     webhookScope: $("webhookScope"),
     chatIdRow: $("chatIdRow"),
     webhookChatId: $("webhookChatId"),
+    webhookCatchUp: $("webhookCatchUp"),
+    webhookRole: $("webhookRole"),
     pinCurrentChat: $("pinCurrentChat"),
     testWebhook: $("testWebhook"),
     saveBtn: $("saveBtn"),
@@ -50,7 +52,9 @@
       webhookEnabled: els.webhookEnabled.checked,
       webhookUrl: els.webhookUrl.value.trim(),
       webhookScope: els.webhookScope.value,
-      webhookChatId: els.webhookChatId.value.trim()
+      webhookChatId: els.webhookChatId.value.trim(),
+      webhookCatchUp: els.webhookCatchUp.checked,
+      webhookRole: els.webhookRole.value
     };
   }
 
@@ -120,6 +124,8 @@
     els.webhookUrl.value = s.webhookUrl;
     els.webhookScope.value = s.webhookScope;
     els.webhookChatId.value = s.webhookChatId;
+    els.webhookCatchUp.checked = s.webhookCatchUp !== false;
+    els.webhookRole.value = s.webhookRole || "primary";
     syncVisibility();
     refreshLiveStatus();
   });
@@ -134,6 +140,8 @@
     syncVisibility();
     saveSettings(true);
   });
+  els.webhookCatchUp.addEventListener("change", () => saveSettings(true));
+  els.webhookRole.addEventListener("change", () => saveSettings(true));
 
   els.pinCurrentChat.addEventListener("click", () => {
     if (activeChatId) {

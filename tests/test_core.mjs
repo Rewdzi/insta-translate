@@ -78,3 +78,50 @@ test("Instagram Direct URL helpers", () => {
   assert.equal(Core.isInstagramDirectUrl("https://www.instagram.com/explore/"), false);
   assert.equal(Core.getChatIdFromUrl("https://www.instagram.com/direct/t/178412345/"), "178412345");
 });
+
+test("selectCatchUpMessages seeds first-time chat without spamming, then catches up missed messages in order", () => {
+  const items = [
+    { hash: "h1", text: "old 1" },
+    { hash: "h2", text: "old 2" },
+    { hash: "h3", text: "missed 1" },
+    { hash: "h4", text: "missed 2" }
+  ];
+
+  // First time webhook sees chat -> seeds without sending
+  const first = Core.selectCatchUpMessages(items.slice(0, 2), [], { initialized: false });
+  assert.equal(first.toSend.length, 0);
+  assert.deepEqual(first.seedHashes, ["h1", "h2"]);
+
+  // Reopen 3 days later -> sends only messages after h2 in chronological order
+  const later = Core.selectCatchUpMessages(items, ["h1", "h2"], { initialized: true });
+  assert.deepEqual(later.toSend.map((x) => x.hash), ["h3", "h4"]);
+
+  // If old watermark scrolled completely off screen -> sends loaded missed messages capped by maxItems
+  const scrolled = Core.selectCatchUpMessages(
+    [{ hash: "h9" }, { hash: "h10" }, { hash: "h11" }],
+    ["h1", "h2"],
+    { initialized: true, maxItems: 2 }
+  );
+  assert.deepEqual(scrolled.toSend.map((x) => x.hash), ["h10", "h11"]);
+});
+
+test("makeWebhookFingerprint distinguishes repeated identical words via preceding message", () => {
+  const mon = Core.makeWebhookFingerprint({ chatId: "123", own: false, text: "Hola", prevText: "nos vemos" });
+  const thu = Core.makeWebhookFingerprint({ chatId: "123", own: false, text: "Hola", prevText: "ya llegue" });
+  const same = Core.makeWebhookFingerprint({ chatId: "123", own: false, text: "Hola", prevText: "nos vemos" });
+  assert.equal(mon, same);
+  assert.notEqual(mon, thu);
+});
+
+test("pruneWebhookLedger stays strictly under chrome.storage.sync 8KB item limit", () => {
+  const big = { v: 1, chats: {} };
+  for (let c = 0; c < 30; c += 1) {
+    big.chats[`chat_${c}`] = {
+      init: 1,
+      at: 1000 + c,
+      hashes: Array.from({ length: 150 }, (_, i) => `h${c}_${i}`)
+    };
+  }
+  const pruned = Core.pruneWebhookLedger(big, 6400);
+  assert.ok(JSON.stringify(pruned).length <= 6400);
+});

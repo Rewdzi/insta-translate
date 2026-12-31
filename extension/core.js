@@ -34,7 +34,10 @@
     webhookUrl: "",
     // "all" or "current" (restricted to webhookChatId)
     webhookScope: "all",
-    webhookChatId: ""
+    webhookChatId: "",
+    webhookCatchUp: true,
+    // "primary" (0s) or "backup" (15s delay + chrome.storage.sync dedupe check)
+    webhookRole: "primary"
   };
 
   const URL_RE = /\b(?:https?:\/\/|www\.)\S+/giu;
@@ -225,6 +228,81 @@
     }
   }
 
+  function fnv1aHash(input) {
+    let h = 2166136261;
+    const str = String(input || "");
+    for (let i = 0; i < str.length; i += 1) {
+      h ^= str.charCodeAt(i);
+      h = Math.imul(h, 16777619) >>> 0;
+    }
+    return h.toString(16).padStart(8, "0");
+  }
+
+  function makeWebhookFingerprint({ chatId, own, text, prevText }) {
+    const norm = (s) => String(s || "").normalize("NFC").replace(/\s+/g, " ").trim();
+    const prev = norm(prevText).slice(0, 48);
+    return fnv1aHash(`${chatId || ""}|${own ? "1" : "0"}|${norm(text)}|${prev}`);
+  }
+
+  // Watermark catch-up selector:
+  // - First time webhook sees a chat (initialized === false): seeds visible messages without blasting old history.
+  // - Subsequent visits (initialized === true): sends only messages strictly AFTER the newest already-seen message
+  //   (or up to maxItems if the old watermark scrolled off the top after days away).
+  function selectCatchUpMessages(items, knownHashes, { initialized = false, maxItems = 40 } = {}) {
+    if (!Array.isArray(items) || items.length === 0) {
+      return { toSend: [], seedHashes: [] };
+    }
+    if (!initialized) {
+      return { toSend: [], seedHashes: items.map((it) => it.hash) };
+    }
+    const known = knownHashes instanceof Set ? knownHashes : new Set(knownHashes || []);
+    let lastSeenIdx = -1;
+    for (let i = 0; i < items.length; i += 1) {
+      if (known.has(items[i].hash)) lastSeenIdx = i;
+    }
+    const missed = lastSeenIdx !== -1 ? items.slice(lastSeenIdx + 1) : items;
+    const filtered = missed.filter((it) => !known.has(it.hash));
+    return {
+      toSend: filtered.slice(-maxItems),
+      seedHashes: []
+    };
+  }
+
+  function pruneWebhookLedger(ledger, maxBytes = 6400) {
+    const clean = { v: 1, chats: {} };
+    const srcChats = ledger && typeof ledger === "object" && ledger.chats && typeof ledger.chats === "object"
+      ? ledger.chats
+      : {};
+    const entries = Object.entries(srcChats)
+      .filter(([id, c]) => typeof id === "string" && id.length > 0 && c && typeof c === "object")
+      .sort((a, b) => (Number(b[1].at) || 0) - (Number(a[1].at) || 0))
+      .slice(0, 20);
+
+    for (const [id, c] of entries) {
+      const hashes = Array.isArray(c.hashes)
+        ? [...new Set(c.hashes.filter((h) => typeof h === "string" && h.length <= 16))].slice(-120)
+        : [];
+      clean.chats[id] = { init: 1, at: Number(c.at) || Date.now(), hashes };
+    }
+
+    // Trim oldest hashes/chats if over chrome.storage.sync 8KB single-item safety margin
+    while (JSON.stringify(clean).length > maxBytes) {
+      const keys = Object.keys(clean.chats);
+      if (keys.length === 0) break;
+      let trimmed = false;
+      for (const k of keys) {
+        if (clean.chats[k].hashes.length > 20) {
+          clean.chats[k].hashes = clean.chats[k].hashes.slice(-Math.floor(clean.chats[k].hashes.length / 2));
+          trimmed = true;
+        }
+      }
+      if (!trimmed) {
+        delete clean.chats[keys[keys.length - 1]];
+      }
+    }
+    return clean;
+  }
+
   globalThis.InstaTranslateCore = {
     SUPPORTED_LANGUAGES,
     DEFAULT_SETTINGS,
@@ -237,6 +315,10 @@
     escapeDiscordMarkdown,
     extractInstagramHandleFromHref,
     buildDiscordWebhookPayload,
+    fnv1aHash,
+    makeWebhookFingerprint,
+    selectCatchUpMessages,
+    pruneWebhookLedger,
     getChatIdFromUrl,
     isInstagramDirectUrl
   };
