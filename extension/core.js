@@ -131,31 +131,77 @@
       .replace(/(https?):(?=\/\/)/gi, "$1\\:");
   }
 
-  function buildDiscordWebhookPayload({ chatTitle, sender, original, translated, fromLang, toLang, provider }) {
-    const header = [chatTitle, sender].filter(Boolean).join(" • ") || "Instagram Direct";
-    const langTag = fromLang && toLang ? `${fromLang.toUpperCase()} → ${toLang.toUpperCase()}` : (toLang || "").toUpperCase();
-    const footerText = [langTag, provider].filter(Boolean).join(" • ") || "InstaTranslate";
+  const RESERVED_IG_PATHS = new Set([
+    "direct", "explore", "reels", "reel", "stories", "p", "tv",
+    "accounts", "about", "legal", "api", "graphql", "challenge",
+    "session", "emails", "developer", "press", "privacy", "terms"
+  ]);
+
+  function extractInstagramHandleFromHref(href) {
+    if (typeof href !== "string" || !href.trim()) return null;
+    let pathname = href.trim();
+    try {
+      if (/^https?:\/\//i.test(pathname)) {
+        const u = new URL(pathname);
+        if (!u.hostname.endsWith("instagram.com")) return null;
+        pathname = u.pathname;
+      }
+    } catch {
+      return null;
+    }
+    const m = /^\/([A-Za-z0-9._]{1,30})\/?(?:[?#].*)?$/.exec(pathname);
+    if (!m) return null;
+    const handle = m[1];
+    if (RESERVED_IG_PATHS.has(handle.toLowerCase())) return null;
+    return `@${handle}`;
+  }
+
+  function buildDiscordWebhookPayload({ chatTitle, sender, own, original, translated, fromLang, toLang, provider }) {
+    const authorName = own
+      ? "You"
+      : (sender || chatTitle || "Instagram Direct");
+
+    const hasTranslation = Boolean(translated && String(translated).trim());
+    const langTag = hasTranslation && fromLang && toLang
+      ? `${fromLang.toUpperCase()} → ${toLang.toUpperCase()}`
+      : hasTranslation && toLang
+        ? toLang.toUpperCase()
+        : "";
+
+    let chatContext = "";
+    if (own && chatTitle && chatTitle !== "Instagram Direct") {
+      chatContext = `To ${chatTitle}`;
+    } else if (!own && chatTitle && sender && chatTitle !== sender && chatTitle !== "Instagram Direct") {
+      chatContext = chatTitle;
+    }
+
+    const footerText = [chatContext, langTag, hasTranslation ? provider : ""].filter(Boolean).join(" • ") || "InstaTranslate";
+
+    const embed = {
+      author: { name: authorName.slice(0, 256) },
+      color: own ? 0x5865f2 : 0xe1306c,
+      footer: { text: footerText.slice(0, 2048) },
+      timestamp: new Date().toISOString()
+    };
+
+    if (hasTranslation) {
+      embed.fields = [
+        {
+          name: "Original",
+          value: escapeDiscordMarkdown(original).slice(0, 1024) || "—"
+        },
+        {
+          name: "Translation",
+          value: escapeDiscordMarkdown(translated).slice(0, 1024) || "—"
+        }
+      ];
+    } else {
+      embed.description = escapeDiscordMarkdown(original).slice(0, 4096) || "—";
+    }
 
     return {
       allowed_mentions: { parse: [] },
-      embeds: [
-        {
-          author: { name: header.slice(0, 256) },
-          color: 0xe1306c,
-          fields: [
-            {
-              name: "Original",
-              value: escapeDiscordMarkdown(original).slice(0, 1024) || "—"
-            },
-            {
-              name: "Translation",
-              value: escapeDiscordMarkdown(translated).slice(0, 1024) || "—"
-            }
-          ],
-          footer: { text: footerText.slice(0, 2048) },
-          timestamp: new Date().toISOString()
-        }
-      ]
+      embeds: [embed]
     };
   }
 
@@ -189,6 +235,7 @@
     isEffectivelySame,
     normalizeDiscordWebhookUrl,
     escapeDiscordMarkdown,
+    extractInstagramHandleFromHref,
     buildDiscordWebhookPayload,
     getChatIdFromUrl,
     isInstagramDirectUrl

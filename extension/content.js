@@ -237,11 +237,77 @@
     return null;
   }
 
-  function getChatTitle() {
-    const main = document.querySelector('div[role="main"]') || document.body;
-    const heading = main.querySelector("header h1, header h2, header a span[dir='auto'], header span[dir='auto']");
-    const text = heading?.textContent?.trim();
-    return text && text.length <= 80 ? text : "Instagram Direct";
+  function extractHandleFromAlt(alt) {
+    if (!alt) return null;
+    const m = /^([A-Za-z0-9._]{1,30})(?:'s|’s)?\s+profile\s+picture/i.exec(alt.trim());
+    if (m) return `@${m[1]}`;
+    return null;
+  }
+
+  function findChatPaneRoot(chatContainer) {
+    if (!chatContainer) return document.querySelector('div[role="main"]') || document.body;
+    let cur = chatContainer;
+    while (cur && cur.parentElement && cur.parentElement !== document.body) {
+      const pr = cur.parentElement.getBoundingClientRect();
+      const cr = cur.getBoundingClientRect();
+      // Stop right before the horizontal split container that includes the left inbox sidebar
+      if (pr.width > cr.width + 140) return cur;
+      cur = cur.parentElement;
+    }
+    return cur || chatContainer;
+  }
+
+  function getChatPeerLabel(chatContainer) {
+    const pane = findChatPaneRoot(chatContainer);
+    const paneRect = pane.getBoundingClientRect();
+    const headerMaxY = paneRect.top + 100;
+
+    // 1. Best: profile link in the chat top bar (<a href="/username/">)
+    for (const a of pane.querySelectorAll("a[href]")) {
+      const r = a.getBoundingClientRect();
+      if (r.height === 0 || r.top > headerMaxY) continue;
+      const handle = Core.extractInstagramHandleFromHref(a.getAttribute("href"));
+      if (handle) return handle;
+    }
+
+    // 2. Fallback: avatar img alt text in the chat top bar
+    for (const img of pane.querySelectorAll("img[alt]")) {
+      const r = img.getBoundingClientRect();
+      if (r.height === 0 || r.top > headerMaxY) continue;
+      const handle = extractHandleFromAlt(img.getAttribute("alt"));
+      if (handle) return handle;
+    }
+
+    // 3. Fallback: visible title text in the chat top bar (skipping "Active ..." status)
+    for (const node of pane.querySelectorAll("h1, h2, h3, span[dir='auto']")) {
+      if (node.closest(".it-header-controls")) continue;
+      const r = node.getBoundingClientRect();
+      if (r.height === 0 || r.top > headerMaxY || r.left > paneRect.left + paneRect.width * 0.7) continue;
+      const txt = node.textContent?.trim() || "";
+      if (!txt || txt.length > 60 || /^active\b/i.test(txt)) continue;
+      return txt;
+    }
+
+    return "Instagram Direct";
+  }
+
+  function getRowSenderLabel(el, chatContainer) {
+    const row = el.closest('div[role="row"]');
+    if (row) {
+      // Group chat / per-row profile link
+      for (const a of row.querySelectorAll("a[href]")) {
+        if (el.contains(a)) continue;
+        const handle = Core.extractInstagramHandleFromHref(a.getAttribute("href"));
+        if (handle) return handle;
+      }
+      // Per-row avatar alt text
+      for (const img of row.querySelectorAll("img[alt]")) {
+        if (el.contains(img)) continue;
+        const handle = extractHandleFromAlt(img.getAttribute("alt"));
+        if (handle) return handle;
+      }
+    }
+    return getChatPeerLabel(chatContainer);
   }
 
   function isCandidateMessageNode(el) {
@@ -587,32 +653,41 @@
     renderMessageState(el, bubbleEl, state);
   }
 
-  function maybeSendWebhook(original, translated, fromLang, provider) {
-    if (!settings.webhookEnabled) return;
-    if (!Core.normalizeDiscordWebhookUrl(settings.webhookUrl)) return;
+  function isWebhookActiveHere() {
+    if (!settings.webhookEnabled) return false;
+    if (!Core.normalizeDiscordWebhookUrl(settings.webhookUrl)) return false;
     if (settings.webhookScope === "current" && settings.webhookChatId && settings.webhookChatId !== currentChatId) {
-      return;
+      return false;
     }
+    return true;
+  }
 
-    const dedupeKey = `${currentChatId || ""}|${original}`;
+  function maybeSendWebhook({ el, chatContainer, own, original, translated, fromLang, provider }) {
+    if (!isWebhookActiveHere()) return;
+
+    const dedupeKey = `${currentChatId || ""}|${own ? "you" : "peer"}|${original}`;
     if (sentWebhookKeys.has(dedupeKey)) return;
     sentWebhookKeys.add(dedupeKey);
     if (sentWebhookKeys.size > 400) {
       sentWebhookKeys.delete(sentWebhookKeys.values().next().value);
     }
 
+    const chatTitle = getChatPeerLabel(chatContainer);
+    const sender = own ? "You" : getRowSenderLabel(el, chatContainer);
+
     sendRuntimeMessage({
       type: "IT_WEBHOOK_SEND",
       payload: {
         webhookUrl: settings.webhookUrl,
         data: {
-          chatTitle: getChatTitle(),
-          sender: "",
+          chatTitle,
+          sender,
+          own,
           original,
-          translated,
-          fromLang,
+          translated: translated || null,
+          fromLang: fromLang || null,
           toLang: settings.targetLang || "en",
-          provider
+          provider: provider || null
         }
       }
     });
@@ -629,13 +704,18 @@
       return;
     }
 
+    const bubbleEl = findBubbleHost(el, chatContainer);
+    const isRealBubble = bubbleEl !== el;
+    const own = detectIsOwnMessage(bubbleEl, chatContainer);
+
     if (!Core.isWorthTranslating(rawText)) {
       processedNodes.set(el, { original: rawText, skipped: true });
+      // Still forward live chat bubbles (e.g. "ok", "lol", emoji) to webhook if active
+      if (isLive && isRealBubble && isWebhookActiveHere()) {
+        maybeSendWebhook({ el, chatContainer, own, original: rawText, translated: null });
+      }
       return;
     }
-
-    const bubbleEl = findBubbleHost(el, chatContainer);
-    const own = detectIsOwnMessage(bubbleEl, chatContainer);
 
     const state = {
       original: rawText,
@@ -653,8 +733,22 @@
     // Place the BetterBLOX translate icon as a flex sibling outside the bubble (never touches bubble overflow!)
     attachTranslateKey(el, bubbleEl, chatContainer, state);
 
-    // Own (sent) messages stay in original text until clicked
-    if (own) return;
+    // Own (sent) messages stay in original text in IG UI, but still forward live to Discord webhook as "You"
+    if (own) {
+      if (isLive && isRealBubble && isWebhookActiveHere()) {
+        const res = await translateMessage(rawText);
+        maybeSendWebhook({
+          el,
+          chatContainer,
+          own: true,
+          original: rawText,
+          translated: res.ok ? res.text : null,
+          fromLang: res.ok ? res.from : null,
+          provider: res.ok ? res.provider : null
+        });
+      }
+      return;
+    }
 
     // Received messages auto-translate immediately
     state.busy = true;
@@ -669,6 +763,9 @@
         stats.lastError = res.error || res.reason || "translation failed";
         console.debug("[InstaTranslate] failed:", res);
         processedNodes.delete(el);
+      } else if (isLive && isRealBubble) {
+        // Received message already in target language -> still forward to Discord webhook with @username
+        maybeSendWebhook({ el, chatContainer, own: false, original: rawText, translated: null });
       }
       renderMessageState(el, bubbleEl, state);
       return;
@@ -689,7 +786,15 @@
     renderMessageState(el, bubbleEl, state);
 
     if (isLive) {
-      maybeSendWebhook(rawText, res.text, res.from, res.provider);
+      maybeSendWebhook({
+        el,
+        chatContainer,
+        own: false,
+        original: rawText,
+        translated: res.text,
+        fromLang: res.from,
+        provider: res.provider
+      });
     }
   }
 

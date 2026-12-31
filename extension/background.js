@@ -200,8 +200,9 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   if (message.type === "IT_WEBHOOK_TEST") {
     const { webhookUrl } = message.payload || {};
     const body = Core.buildDiscordWebhookPayload({
-      chatTitle: "InstaTranslate Test",
-      sender: "Test Message",
+      chatTitle: "@example_user",
+      sender: "@example_user",
+      own: false,
       original: "Hola, ¿cómo estás?",
       translated: "Hi, how are you?",
       fromLang: "es",

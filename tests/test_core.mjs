@@ -32,21 +32,45 @@ test("normalizeDiscordWebhookUrl validates Discord URLs and thread_id", () => {
   assert.equal(Core.normalizeDiscordWebhookUrl("http://discord.com/api/webhooks/123456789012345678/abcdefghijklmnopqrstuvwxyz123456"), null);
 });
 
-test("buildDiscordWebhookPayload puts Original first and Translation underneath", () => {
-  const payload = Core.buildDiscordWebhookPayload({
-    chatTitle: "Carlos",
-    sender: "",
+test("buildDiscordWebhookPayload formats @username vs You with optional translation", () => {
+  const received = Core.buildDiscordWebhookPayload({
+    chatTitle: "@carlos_ig",
+    sender: "@carlos_ig",
+    own: false,
     original: "Hola amigo",
     translated: "Hello friend",
     fromLang: "es",
     toLang: "en",
     provider: "DeepL"
   });
-  assert.equal(payload.embeds.length, 1);
-  assert.equal(payload.embeds[0].fields[0].name, "Original");
-  assert.equal(payload.embeds[0].fields[0].value, "Hola amigo");
-  assert.equal(payload.embeds[0].fields[1].name, "Translation");
-  assert.equal(payload.embeds[0].fields[1].value, "Hello friend");
+  assert.equal(received.embeds.length, 1);
+  assert.equal(received.embeds[0].author.name, "@carlos_ig");
+  assert.equal(received.embeds[0].color, 0xe1306c);
+  assert.equal(received.embeds[0].fields[0].name, "Original");
+  assert.equal(received.embeds[0].fields[0].value, "Hola amigo");
+  assert.equal(received.embeds[0].fields[1].name, "Translation");
+  assert.equal(received.embeds[0].fields[1].value, "Hello friend");
+
+  const ownEnglish = Core.buildDiscordWebhookPayload({
+    chatTitle: "@carlos_ig",
+    sender: "You",
+    own: true,
+    original: "Have a good night",
+    translated: null
+  });
+  assert.equal(ownEnglish.embeds[0].author.name, "You");
+  assert.equal(ownEnglish.embeds[0].color, 0x5865f2);
+  assert.equal(ownEnglish.embeds[0].description, "Have a good night");
+  assert.equal(ownEnglish.embeds[0].fields, undefined);
+  assert.equal(ownEnglish.embeds[0].footer.text, "To @carlos_ig");
+});
+
+test("extractInstagramHandleFromHref extracts @username and skips reserved paths", () => {
+  assert.equal(Core.extractInstagramHandleFromHref("/jazmin_mel/"), "@jazmin_mel");
+  assert.equal(Core.extractInstagramHandleFromHref("https://www.instagram.com/user.123/"), "@user.123");
+  assert.equal(Core.extractInstagramHandleFromHref("/direct/t/12345/"), null);
+  assert.equal(Core.extractInstagramHandleFromHref("/explore/"), null);
+  assert.equal(Core.extractInstagramHandleFromHref("/reels/"), null);
 });
 
 test("Instagram Direct URL helpers", () => {
