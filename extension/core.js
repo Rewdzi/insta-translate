@@ -184,12 +184,36 @@
     return m ? `https://i.giphy.com/media/${m[1]}/giphy.gif` : null;
   }
 
+  function buildDiscordWebhookUrl(normalizedUrl, { wait = false, messageId = null } = {}) {
+    const u = new URL(normalizedUrl);
+    if (messageId && /^\d{15,25}$/.test(String(messageId))) {
+      u.pathname = `${u.pathname.replace(/\/$/, "")}/messages/${messageId}`;
+    } else if (wait) {
+      u.searchParams.set("wait", "true");
+    }
+    return u.toString();
+  }
+
+  function formatShortTime(ts) {
+    if (typeof ts !== "number" || !Number.isFinite(ts)) return "";
+    try {
+      return new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit" }).format(new Date(ts));
+    } catch {
+      return "";
+    }
+  }
+
   function buildDiscordEmbed({
     chatTitle,
     sender,
     own,
     original,
     translated,
+    beforeOriginal,
+    beforeTranslated,
+    edited,
+    originalAt,
+    editedAt,
     fromLang,
     toLang,
     provider,
@@ -201,6 +225,7 @@
 
     const hasOriginal = Boolean(original && String(original).trim());
     const hasTranslation = Boolean(translated && String(translated).trim());
+    const hasBefore = Boolean(edited && beforeOriginal && String(beforeOriginal).trim());
     const langTag = hasTranslation && fromLang && toLang
       ? `${fromLang.toUpperCase()} → ${toLang.toUpperCase()}`
       : hasTranslation && toLang
@@ -214,16 +239,57 @@
       chatContext = chatTitle;
     }
 
-    const footerText = [chatContext, langTag, hasTranslation ? provider : ""].filter(Boolean).join(" • ") || "InstaTranslate";
+    let editedTag = "";
+    if (edited) {
+      const origTime = formatShortTime(originalAt);
+      editedTag = origTime ? `Edited (orig. ${origTime})` : "Edited";
+    }
+
+    const footerText =
+      [chatContext, langTag, hasTranslation ? provider : "", editedTag].filter(Boolean).join(" • ") ||
+      "InstaTranslate";
+
+    const ts = edited && typeof editedAt === "number"
+      ? editedAt
+      : (typeof originalAt === "number" ? originalAt : Date.now());
 
     const embed = {
       author: { name: authorName.slice(0, 256) },
       color: own ? 0x5865f2 : 0xe1306c,
       footer: { text: footerText.slice(0, 2048) },
-      timestamp: new Date().toISOString()
+      timestamp: new Date(ts).toISOString()
     };
 
-    if (hasTranslation) {
+    if (hasBefore) {
+      const beforeParts = [escapeDiscordMarkdown(beforeOriginal)];
+      if (beforeTranslated && String(beforeTranslated).trim()) {
+        beforeParts.push(`*${escapeDiscordMarkdown(beforeTranslated)}*`);
+      }
+      const fields = [
+        {
+          name: "Before",
+          value: beforeParts.join("\n").slice(0, 1024) || "—"
+        }
+      ];
+      if (hasTranslation) {
+        fields.push(
+          {
+            name: "After (Original)",
+            value: escapeDiscordMarkdown(original).slice(0, 1024) || "—"
+          },
+          {
+            name: "After (Translation)",
+            value: escapeDiscordMarkdown(translated).slice(0, 1024) || "—"
+          }
+        );
+      } else {
+        fields.push({
+          name: "After",
+          value: escapeDiscordMarkdown(original).slice(0, 1024) || "—"
+        });
+      }
+      embed.fields = fields;
+    } else if (hasTranslation) {
       embed.fields = [
         {
           name: "Original",
@@ -401,6 +467,7 @@
     isWorthTranslating,
     isEffectivelySame,
     normalizeDiscordWebhookUrl,
+    buildDiscordWebhookUrl,
     escapeDiscordMarkdown,
     extractInstagramHandleFromHref,
     stableMediaKey,

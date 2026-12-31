@@ -15,7 +15,9 @@
   let detectedPeerLang = null;
 
   let processedNodes = new WeakMap();
+  let rowMessageMeta = new WeakMap();
   let stateByButton = new WeakMap();
+  const discordRefsByHash = new Map();
   const inFlightWebhookHashes = new Set();
   const localTranslators = new Map();
   let localDetectorPromise = null;
@@ -975,12 +977,43 @@
         type: "IT_WEBHOOK_SEND",
         payload: {
           webhookUrl: settings.webhookUrl,
-          items: remaining
+          items: remaining.map(({ el: _el, ...rest }) => rest)
         }
       });
 
       const sentHashes = Array.isArray(res?.sentHashes) ? res.sentHashes : [];
       const skippedHashes = Array.isArray(res?.skippedHashes) ? res.skippedHashes : [];
+      const sentRefs = Array.isArray(res?.sentRefs) ? res.sentRefs : [];
+      for (const ref of sentRefs) {
+        if (ref?.hash && ref?.messageId) {
+          discordRefsByHash.set(ref.hash, ref);
+          if (discordRefsByHash.size > 300) {
+            discordRefsByHash.delete(discordRefsByHash.keys().next().value);
+          }
+        }
+      }
+      // Attach Discord message reference + original timestamp to each row/node so later edits can PATCH in place
+      for (const it of remaining) {
+        if (!sentHashes.includes(it.hash)) continue;
+        const ref = discordRefsByHash.get(it.hash) || null;
+        const row = it.el?.closest?.('div[role="row"]');
+        const meta = {
+          original: it.original,
+          translated: it.translated || null,
+          own: it.own,
+          hash: it.hash,
+          originalAt: it.originalAt || Date.now(),
+          discordRef: ref
+        };
+        if (row) rowMessageMeta.set(row, meta);
+        const st = processedNodes.get(it.el);
+        if (st) {
+          st.webhookHash = it.hash;
+          st.originalAt = meta.originalAt;
+          st.discordRef = ref;
+        }
+      }
+
       const ackHashes = [...sentHashes, ...skippedHashes];
       if (ackHashes.length > 0) {
         await recordHashesToLedger(chatId, ackHashes);
@@ -1096,6 +1129,7 @@
 
             prepared[idx] = {
               hash: item.hash,
+              el: item.el,
               chatTitle,
               sender,
               own: item.own,
@@ -1104,6 +1138,7 @@
               fromLang,
               toLang: settings.targetLang || "en",
               provider,
+              originalAt: Date.now(),
               imageUrl: null,
               imageDataUrl: null
             };
@@ -1123,6 +1158,78 @@
     }
   }
 
+  async function handleEditedMessageWebhook({ el, row, chatContainer, own, beforeOriginal, beforeTranslated, originalAt, discordRef, newOriginal, newTranslated, fromLang, provider }) {
+    const chatId = Core.getChatIdFromUrl(location.href);
+    if (!chatId || !isWebhookActiveHere()) return;
+
+    // Claim the edited message's new hash immediately so syncWebhooksForChat doesn't double-post it while PATCHing
+    const preItems = await collectVisibleChatItems(chatContainer);
+    const preMatch = preItems.find((it) => it.el === el);
+    const newHash = preMatch?.hash || null;
+    if (newHash) {
+      if (inFlightWebhookHashes.has(newHash)) return;
+      inFlightWebhookHashes.add(newHash);
+    }
+
+    try {
+      const editedAt = Date.now();
+      const chatTitle = getChatPeerLabel(chatContainer);
+      const sender = own ? "You" : getRowSenderLabel(el, chatContainer);
+
+      const res = await sendRuntimeMessage({
+        type: "IT_WEBHOOK_EDIT",
+        payload: {
+          webhookUrl: settings.webhookUrl,
+          ref: discordRef || null,
+          data: {
+            chatTitle,
+            sender,
+            own,
+            beforeOriginal,
+            beforeTranslated: beforeTranslated || null,
+            original: newOriginal,
+            translated: newTranslated || null,
+            edited: true,
+            originalAt,
+            editedAt,
+            fromLang: fromLang || null,
+            toLang: settings.targetLang || "en",
+            provider: provider || null
+          }
+        }
+      });
+
+      if (res?.ok) {
+        const updatedRef = res.messageId
+          ? { messageId: res.messageId, embedIndex: res.embedIndex ?? 0, embeds: res.embeds }
+          : discordRef;
+
+        if (newHash) {
+          await recordHashesToLedger(chatId, [newHash]);
+          if (updatedRef) discordRefsByHash.set(newHash, { ...updatedRef, hash: newHash });
+        }
+        if (row) {
+          rowMessageMeta.set(row, {
+            original: newOriginal,
+            translated: newTranslated || null,
+            own,
+            hash: newHash,
+            originalAt,
+            discordRef: updatedRef
+          });
+        }
+        const st = processedNodes.get(el);
+        if (st) {
+          st.originalAt = originalAt;
+          st.discordRef = updatedRef;
+        }
+        stats.webhookStatus = `Edited: ${sender}`;
+      }
+    } finally {
+      if (newHash) inFlightWebhookHashes.delete(newHash);
+    }
+  }
+
   async function processMessageNode(el, chatContainer) {
     if (!settings.enabled) return;
     const rawText = getCleanText(el);
@@ -1134,11 +1241,37 @@
       return;
     }
 
+    const row = el.closest('div[role="row"]');
+    const prevMeta = existing && existing.original && existing.original !== rawText
+      ? {
+          original: existing.original,
+          translated: existing.translated || null,
+          originalAt: existing.originalAt || Date.now(),
+          discordRef: existing.discordRef || (existing.webhookHash ? discordRefsByHash.get(existing.webhookHash) : null)
+        }
+      : (row ? rowMessageMeta.get(row) : null);
+
+    const isEdit = Boolean(prevMeta && prevMeta.original && prevMeta.original !== rawText);
+
     const bubbleEl = findBubbleHost(el, chatContainer);
     const own = detectIsOwnMessage(bubbleEl, chatContainer);
 
     if (!Core.isWorthTranslating(rawText)) {
       processedNodes.set(el, { original: rawText, skipped: true });
+      if (isEdit && isWebhookActiveHere()) {
+        handleEditedMessageWebhook({
+          el,
+          row,
+          chatContainer,
+          own,
+          beforeOriginal: prevMeta.original,
+          beforeTranslated: prevMeta.translated,
+          originalAt: prevMeta.originalAt,
+          discordRef: prevMeta.discordRef,
+          newOriginal: rawText,
+          newTranslated: null
+        });
+      }
       return;
     }
 
@@ -1151,15 +1284,36 @@
       busy: false,
       own,
       provider: null,
-      btn: null,
-      slot: null
+      btn: existing?.btn || null,
+      slot: existing?.slot || null,
+      originalAt: prevMeta?.originalAt || Date.now(),
+      discordRef: prevMeta?.discordRef || null
     };
     processedNodes.set(el, state);
 
     attachTranslateKey(el, bubbleEl, chatContainer, state);
 
     // Own (sent) messages stay in original text in IG UI (click icon to translate on demand)
-    if (own) return;
+    if (own) {
+      if (isEdit && isWebhookActiveHere()) {
+        const res = await translateMessage(rawText);
+        handleEditedMessageWebhook({
+          el,
+          row,
+          chatContainer,
+          own: true,
+          beforeOriginal: prevMeta.original,
+          beforeTranslated: prevMeta.translated,
+          originalAt: prevMeta.originalAt,
+          discordRef: prevMeta.discordRef,
+          newOriginal: rawText,
+          newTranslated: res.ok ? res.text : null,
+          fromLang: res.ok ? res.from : null,
+          provider: res.ok ? res.provider : null
+        });
+      }
+      return;
+    }
 
     state.busy = true;
     renderMessageState(el, bubbleEl, state);
@@ -1173,6 +1327,19 @@
         stats.lastError = res.error || res.reason || "translation failed";
         console.debug("[InstaTranslate] failed:", res);
         processedNodes.delete(el);
+      } else if (isEdit && isWebhookActiveHere()) {
+        handleEditedMessageWebhook({
+          el,
+          row,
+          chatContainer,
+          own: false,
+          beforeOriginal: prevMeta.original,
+          beforeTranslated: prevMeta.translated,
+          originalAt: prevMeta.originalAt,
+          discordRef: prevMeta.discordRef,
+          newOriginal: rawText,
+          newTranslated: null
+        });
       }
       renderMessageState(el, bubbleEl, state);
       return;
@@ -1192,6 +1359,23 @@
     state.showingTranslated = true;
 
     renderMessageState(el, bubbleEl, state);
+
+    if (isEdit && isWebhookActiveHere()) {
+      handleEditedMessageWebhook({
+        el,
+        row,
+        chatContainer,
+        own: false,
+        beforeOriginal: prevMeta.original,
+        beforeTranslated: prevMeta.translated,
+        originalAt: prevMeta.originalAt,
+        discordRef: prevMeta.discordRef,
+        newOriginal: rawText,
+        newTranslated: res.text,
+        fromLang: res.from,
+        provider: res.provider
+      });
+    }
   }
 
   let scanTimer = null;
@@ -1385,6 +1569,13 @@
     if (!Core.isInstagramDirectUrl(location.href)) return;
     let shouldScan = false;
     for (const m of mutations) {
+      if (m.type === "characterData") {
+        const parentEl = m.target?.parentElement;
+        if (parentEl && parentEl.closest('div[role="row"]') && !parentEl.closest(".it-translate-key, [contenteditable='true']")) {
+          shouldScan = true;
+        }
+        continue;
+      }
       if (m.addedNodes.length > 0) {
         if (
           m.addedNodes.length === 1 &&
@@ -1403,7 +1594,7 @@
     if (shouldScan) scheduleScan();
   });
 
-  observer.observe(document.body, { childList: true, subtree: true });
+  observer.observe(document.body, { childList: true, subtree: true, characterData: true });
   setInterval(handleUrlChange, 600);
   // Safety heartbeat: ensures newly sent/received messages are caught even if Instagram mutates text in place
   setInterval(() => {

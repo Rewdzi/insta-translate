@@ -189,3 +189,61 @@ test("isInstagramUiLabel filters Instagram banners like Editing message and Repl
   assert.equal(Core.isInstagramUiLabel("Seen 2m ago"), true);
   assert.equal(Core.isInstagramUiLabel("Hola amigo"), false);
 });
+
+test("buildDiscordEmbed formats edited Before/After fields with original + edit timestamps", () => {
+  const origTs = Date.UTC(2027, 0, 1, 10, 32, 0);
+  const editTs = Date.UTC(2027, 0, 1, 10, 35, 0);
+
+  const editedOwn = Core.buildDiscordEmbed({
+    chatTitle: "@spacegirl7_7_7",
+    sender: "You",
+    own: true,
+    beforeOriginal: "See you at 5",
+    original: "See you at 6",
+    edited: true,
+    originalAt: origTs,
+    editedAt: editTs
+  });
+  assert.equal(editedOwn.author.name, "You");
+  assert.equal(editedOwn.fields[0].name, "Before");
+  assert.equal(editedOwn.fields[0].value, "See you at 5");
+  assert.equal(editedOwn.fields[1].name, "After");
+  assert.equal(editedOwn.fields[1].value, "See you at 6");
+  assert.match(editedOwn.footer.text, /Edited \(orig\./);
+  assert.equal(editedOwn.timestamp, new Date(editTs).toISOString());
+
+  const editedTranslated = Core.buildDiscordEmbed({
+    chatTitle: "@spacegirl7_7_7",
+    sender: "@spacegirl7_7_7",
+    own: false,
+    beforeOriginal: "Nos vemos a las 5",
+    beforeTranslated: "See you at 5",
+    original: "Nos vemos a las 6",
+    translated: "See you at 6",
+    fromLang: "es",
+    toLang: "en",
+    provider: "Google Translate",
+    edited: true,
+    originalAt: origTs,
+    editedAt: editTs
+  });
+  assert.equal(editedTranslated.fields.length, 3);
+  assert.equal(editedTranslated.fields[0].name, "Before");
+  assert.match(editedTranslated.fields[0].value, /Nos vemos a las 5/);
+  assert.match(editedTranslated.fields[0].value, /\*See you at 5\*/);
+  assert.equal(editedTranslated.fields[1].name, "After (Original)");
+  assert.equal(editedTranslated.fields[2].name, "After (Translation)");
+  assert.match(editedTranslated.footer.text, /Edited \(orig\./);
+});
+
+test("buildDiscordWebhookUrl handles wait=true and PATCH /messages/<id> with thread_id", () => {
+  const base = "https://discord.com/api/webhooks/123456789012345678/abcdefghijklmnopqrstuvwxyz123456?thread_id=987654321098765432";
+  assert.equal(
+    Core.buildDiscordWebhookUrl(base, { wait: true }),
+    "https://discord.com/api/webhooks/123456789012345678/abcdefghijklmnopqrstuvwxyz123456?thread_id=987654321098765432&wait=true"
+  );
+  assert.equal(
+    Core.buildDiscordWebhookUrl(base, { messageId: "555555555555555555" }),
+    "https://discord.com/api/webhooks/123456789012345678/abcdefghijklmnopqrstuvwxyz123456/messages/555555555555555555?thread_id=987654321098765432"
+  );
+});

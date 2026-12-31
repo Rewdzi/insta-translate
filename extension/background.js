@@ -223,14 +223,19 @@ async function resolveImageAttachment({ imageUrl, imageDataUrl }) {
   return fetchMediaUrl(imageUrl);
 }
 
-async function postDiscordWebhook(webhookUrl, payload, fileAttachment = null) {
+async function postDiscordWebhook(webhookUrl, payload, fileAttachment = null, { method = "POST", messageId = null } = {}) {
   const normalized = Core.normalizeDiscordWebhookUrl(webhookUrl);
   if (!normalized) {
     return { ok: false, error: "Invalid Discord webhook URL" };
   }
 
+  const targetUrl =
+    method === "PATCH" && messageId
+      ? Core.buildDiscordWebhookUrl(normalized, { messageId })
+      : Core.buildDiscordWebhookUrl(normalized, { wait: true });
+
   let fetchOpts;
-  if (fileAttachment?.blob) {
+  if (fileAttachment?.blob && method === "POST") {
     const form = new FormData();
     form.append("payload_json", JSON.stringify(payload));
     form.append("files[0]", fileAttachment.blob, fileAttachment.filename || "image.jpg");
@@ -242,7 +247,7 @@ async function postDiscordWebhook(webhookUrl, payload, fileAttachment = null) {
     };
   } else {
     fetchOpts = {
-      method: "POST",
+      method,
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
       credentials: "omit",
@@ -250,7 +255,7 @@ async function postDiscordWebhook(webhookUrl, payload, fileAttachment = null) {
     };
   }
 
-  const res = await fetch(normalized, fetchOpts);
+  const res = await fetch(targetUrl, fetchOpts);
 
   if (res.status === 429) {
     let retryAfterMs = 1500;
@@ -267,7 +272,13 @@ async function postDiscordWebhook(webhookUrl, payload, fileAttachment = null) {
     return { ok: false, status: res.status, error: `Discord returned HTTP ${res.status}` };
   }
 
-  return { ok: true, status: res.status };
+  let messageIdOut = messageId || null;
+  try {
+    const json = await res.json();
+    if (typeof json?.id === "string") messageIdOut = json.id;
+  } catch {}
+
+  return { ok: true, status: res.status, messageId: messageIdOut };
 }
 
 async function drainWebhookQueue() {
@@ -279,7 +290,10 @@ async function drainWebhookQueue() {
       let result = { ok: false, error: "Failed" };
       for (let attempt = 0; attempt < 3; attempt += 1) {
         try {
-          result = await postDiscordWebhook(job.webhookUrl, job.payload, job.fileAttachment || null);
+          result = await postDiscordWebhook(job.webhookUrl, job.payload, job.fileAttachment || null, {
+            method: job.method || "POST",
+            messageId: job.messageId || null
+          });
         } catch (err) {
           result = { ok: false, error: String(err?.message || err) };
         }
@@ -299,9 +313,16 @@ async function drainWebhookQueue() {
   }
 }
 
-function enqueueDiscordWebhook(webhookUrl, payload, fileAttachment = null) {
+function enqueueDiscordWebhook(webhookUrl, payload, fileAttachment = null, opts = {}) {
   return new Promise((resolve) => {
-    webhookQueue.push({ webhookUrl, payload, fileAttachment, resolve });
+    webhookQueue.push({
+      webhookUrl,
+      payload,
+      fileAttachment,
+      method: opts.method || "POST",
+      messageId: opts.messageId || null,
+      resolve
+    });
     drainWebhookQueue();
   });
 }
@@ -324,6 +345,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         const chunks = Core.chunkWebhookItems(items);
         const sentHashes = [];
         const skippedHashes = [];
+        const sentRefs = [];
         let lastError = null;
 
         for (const chunk of chunks) {
@@ -343,7 +365,12 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
             });
             const res = await enqueueDiscordWebhook(webhookUrl, body, fileAttachment);
             if (res?.ok) {
-              if (d.hash) sentHashes.push(d.hash);
+              if (d.hash) {
+                sentHashes.push(d.hash);
+                if (res.messageId) {
+                  sentRefs.push({ hash: d.hash, messageId: res.messageId, embedIndex: 0, embeds: body.embeds });
+                }
+              }
             } else {
               lastError = res?.error || "Webhook failed";
               break;
@@ -352,9 +379,14 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
             const body = Core.buildDiscordWebhookPayload(chunk);
             const res = await enqueueDiscordWebhook(webhookUrl, body, null);
             if (res?.ok) {
-              for (const d of chunk) {
-                if (d.hash) sentHashes.push(d.hash);
-              }
+              chunk.forEach((d, idx) => {
+                if (d.hash) {
+                  sentHashes.push(d.hash);
+                  if (res.messageId) {
+                    sentRefs.push({ hash: d.hash, messageId: res.messageId, embedIndex: idx, embeds: body.embeds });
+                  }
+                }
+              });
             } else {
               lastError = res?.error || "Webhook failed";
               break;
@@ -366,6 +398,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
           ok: sentHashes.length > 0 || !lastError,
           sentHashes,
           skippedHashes,
+          sentRefs,
           error: lastError
         };
       }
@@ -387,6 +420,42 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         attachmentName: fileAttachment?.isImage ? fileAttachment.filename : null
       });
       return enqueueDiscordWebhook(webhookUrl, body, fileAttachment);
+    })()
+      .then(sendResponse)
+      .catch((err) => sendResponse({ ok: false, error: String(err?.message || err) }));
+    return true;
+  }
+
+  if (message.type === "IT_WEBHOOK_EDIT") {
+    const { webhookUrl, data, ref } = message.payload || {};
+    (async () => {
+      const editedEmbed = Core.buildDiscordEmbed({ ...(data || {}), edited: true });
+      if (ref?.messageId && Array.isArray(ref.embeds)) {
+        const nextEmbeds = ref.embeds.slice();
+        const idx = typeof ref.embedIndex === "number" && ref.embedIndex >= 0 && ref.embedIndex < nextEmbeds.length
+          ? ref.embedIndex
+          : 0;
+        nextEmbeds[idx] = editedEmbed;
+        const patchBody = { allowed_mentions: { parse: [] }, embeds: nextEmbeds };
+        const patchRes = await enqueueDiscordWebhook(webhookUrl, patchBody, null, {
+          method: "PATCH",
+          messageId: ref.messageId
+        });
+        if (patchRes?.ok) {
+          return { ok: true, messageId: ref.messageId, embedIndex: idx, embeds: nextEmbeds, patched: true };
+        }
+      }
+      // Fallback: post Before/After as a new Discord message if original messageId isn't available
+      const postBody = { allowed_mentions: { parse: [] }, embeds: [editedEmbed] };
+      const postRes = await enqueueDiscordWebhook(webhookUrl, postBody, null, { method: "POST" });
+      return {
+        ok: Boolean(postRes?.ok),
+        messageId: postRes?.messageId || null,
+        embedIndex: 0,
+        embeds: postBody.embeds,
+        patched: false,
+        error: postRes?.error || null
+      };
     })()
       .then(sendResponse)
       .catch((err) => sendResponse({ ok: false, error: String(err?.message || err) }));
