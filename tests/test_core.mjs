@@ -169,3 +169,15 @@ test("chunkWebhookItems batches up to 10 text embeds while keeping images in chr
   assert.equal(split[0].length, 10);
   assert.equal(split[1].length, 2);
 });
+
+test("giphyGifUrlFromMedia extracts animated GIF URL from GIPHY mp4/webp URLs", () => {
+  assert.equal(
+    Core.giphyGifUrlFromMedia("https://media2.giphy.com/media/v1.Y2lkPTc5/3o7TKSjRrfIPjeiVyM/giphy.mp4"),
+    "https://i.giphy.com/media/3o7TKSjRrfIPjeiVyM/giphy.gif"
+  );
+  assert.equal(
+    Core.giphyGifUrlFromMedia("https://media4.giphy.com/media/l0MYt5jPR6QX5pnqM/200w.webp?cid=123"),
+    "https://i.giphy.com/media/l0MYt5jPR6QX5pnqM/giphy.gif"
+  );
+  assert.equal(Core.giphyGifUrlFromMedia("https://scontent.cdninstagram.com/v/photo.jpg"), null);
+});

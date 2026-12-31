@@ -26,6 +26,8 @@
     "*://www.instagram.com/*",
     "*://*.cdninstagram.com/*",
     "*://*.fbcdn.net/*",
+    "*://*.giphy.com/*",
+    "*://*.tenor.com/*",
     "https://api-free.deepl.com/*",
     "https://api.deepl.com/*",
     "https://translate.googleapis.com/*",

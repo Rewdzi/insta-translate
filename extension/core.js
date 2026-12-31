@@ -172,6 +172,12 @@
     }
   }
 
+  function giphyGifUrlFromMedia(src) {
+    if (typeof src !== "string") return null;
+    const m = /^https:\/\/[^/]*giphy\.com\/media\/(?:[^/]+\/)*([A-Za-z0-9_-]{8,32})\/[^/?#]+\.(?:mp4|webp)(?:[?#].*)?$/i.exec(src.trim());
+    return m ? `https://i.giphy.com/media/${m[1]}/giphy.gif` : null;
+  }
+
   function buildDiscordEmbed({
     chatTitle,
     sender,
@@ -391,6 +397,7 @@
     escapeDiscordMarkdown,
     extractInstagramHandleFromHref,
     stableMediaKey,
+    giphyGifUrlFromMedia,
     buildDiscordEmbed,
     buildDiscordWebhookPayload,
     chunkWebhookItems,

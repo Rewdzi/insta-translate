@@ -770,7 +770,7 @@
     const alt = img.getAttribute("alt") || "";
     if (/profile\s+picture/i.test(alt)) return false;
     const src = img.currentSrc || img.src || "";
-    if (!src || /(?:static\.cdninstagram\.com|\/rsrc\.php\/|emoji)/i.test(src)) return false;
+    if (!src || /(?:static\.cdninstagram\.com|\/rsrc\.php\/|\/images\/emoji\.php)/i.test(src)) return false;
 
     if (!img.complete || img.naturalWidth === 0) {
       if (!img.dataset.itImgWait) {
@@ -781,7 +781,27 @@
     }
 
     const r = img.getBoundingClientRect();
-    return r.width >= 80 && r.height >= 80 && img.naturalWidth >= 80 && img.naturalHeight >= 80;
+    return r.width >= 64 && r.height >= 64 && img.naturalWidth >= 64 && img.naturalHeight >= 64;
+  }
+
+  function getVideoMediaSrc(video) {
+    if (!video) return "";
+    return video.currentSrc || video.src || video.querySelector("source")?.src || video.poster || "";
+  }
+
+  function isCandidateChatVideo(video) {
+    if (!video || video.nodeType !== Node.ELEMENT_NODE) return false;
+    if (video.closest(".it-header-controls, header, nav, footer, form, [aria-hidden='true']")) return false;
+    const src = getVideoMediaSrc(video);
+    if (!src) {
+      if (!video.dataset.itVidWait) {
+        video.dataset.itVidWait = "1";
+        video.addEventListener("loadeddata", () => scheduleScan(), { once: true });
+      }
+      return false;
+    }
+    const r = video.getBoundingClientRect();
+    return r.width >= 64 && r.height >= 64;
   }
 
   function findChatImages(container) {
@@ -795,6 +815,12 @@
         if (!seen.has(img) && isCandidateChatImage(img)) {
           seen.add(img);
           out.push(img);
+        }
+      }
+      for (const video of root.querySelectorAll("video")) {
+        if (!seen.has(video) && isCandidateChatVideo(video)) {
+          seen.add(video);
+          out.push(video);
         }
       }
     }
@@ -818,11 +844,13 @@
     }
   }
 
-  async function prepareImageWebhookData(img, chatId, own, prevText) {
-    const src = img.currentSrc || img.src || "";
+  async function prepareImageWebhookData(mediaEl, chatId, own, prevText) {
+    const src = mediaEl.tagName === "VIDEO"
+      ? getVideoMediaSrc(mediaEl)
+      : (mediaEl.currentSrc || mediaEl.src || "");
     if (!src) return null;
 
-    if (src.startsWith("data:image/")) {
+    if (/^data:(?:image|video)\//i.test(src)) {
       const contentHash = Core.fnv1aHash(`${src.slice(0, 8192)}:${src.length}`);
       const hash = Core.makeWebhookFingerprint({ chatId, own, text: `imgb:${contentHash}`, prevText });
       return { hash, imageUrl: null, imageDataUrl: src };

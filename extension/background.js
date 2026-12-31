@@ -160,11 +160,13 @@ function extFromMime(mime) {
   if (m === "image/gif") return "gif";
   if (m === "image/webp") return "webp";
   if (m === "image/avif") return "avif";
+  if (m === "video/mp4") return "mp4";
+  if (m === "video/webm") return "webm";
   return "jpg";
 }
 
 function decodeDataUrlToBlob(dataUrl) {
-  const m = /^data:(image\/[a-z0-9.+-]+);base64,([A-Za-z0-9+/=\s]+)$/i.exec(String(dataUrl || ""));
+  const m = /^data:((?:image|video)\/[a-z0-9.+-]+);base64,([A-Za-z0-9+/=\s]+)$/i.exec(String(dataUrl || ""));
   if (!m) return null;
   const mime = m[1].toLowerCase();
   const binary = atob(m[2].replace(/\s+/g, ""));
@@ -173,10 +175,38 @@ function decodeDataUrlToBlob(dataUrl) {
   for (let i = 0; i < binary.length; i += 1) {
     bytes[i] = binary.charCodeAt(i);
   }
+  const isImage = mime.startsWith("image/");
   return {
     blob: new Blob([bytes], { type: mime }),
-    filename: `image.${extFromMime(mime)}`
+    filename: `${isImage ? "image" : "gif"}.${extFromMime(mime)}`,
+    isImage
   };
+}
+
+async function fetchMediaUrl(url) {
+  try {
+    const res = await fetch(url, {
+      method: "GET",
+      credentials: "omit",
+      signal: AbortSignal.timeout(12000)
+    });
+    if (!res.ok) return null;
+    const ct = (res.headers.get("content-type") || "").toLowerCase();
+    const isImage = ct.startsWith("image/");
+    const isVideo = ct.startsWith("video/");
+    if (!isImage && !isVideo) return null;
+    const blob = await res.blob();
+    if (!blob || blob.size === 0 || blob.size > MAX_UPLOAD_BYTES) return null;
+    const mime = (blob.type || ct).toLowerCase();
+    const finalIsImage = mime.startsWith("image/");
+    return {
+      blob,
+      filename: `${finalIsImage ? "image" : "gif"}.${extFromMime(mime)}`,
+      isImage: finalIsImage
+    };
+  } catch {
+    return null;
+  }
 }
 
 async function resolveImageAttachment({ imageUrl, imageDataUrl }) {
@@ -184,24 +214,13 @@ async function resolveImageAttachment({ imageUrl, imageDataUrl }) {
     return decodeDataUrlToBlob(imageDataUrl);
   }
   if (!imageUrl || !/^https:\/\//i.test(imageUrl)) return null;
-  try {
-    const res = await fetch(imageUrl, {
-      method: "GET",
-      credentials: "omit",
-      signal: AbortSignal.timeout(12000)
-    });
-    if (!res.ok) return null;
-    const ct = res.headers.get("content-type") || "";
-    if (!ct.toLowerCase().startsWith("image/")) return null;
-    const blob = await res.blob();
-    if (!blob || blob.size === 0 || blob.size > MAX_UPLOAD_BYTES) return null;
-    return {
-      blob,
-      filename: `image.${extFromMime(blob.type || ct)}`
-    };
-  } catch {
-    return null;
+  // For GIPHY MP4/WebP loops, try the direct animated .gif first so it animates inside the embed card
+  const giphyGif = Core.giphyGifUrlFromMedia(imageUrl);
+  if (giphyGif) {
+    const gifFile = await fetchMediaUrl(giphyGif);
+    if (gifFile) return gifFile;
   }
+  return fetchMediaUrl(imageUrl);
 }
 
 async function postDiscordWebhook(webhookUrl, payload, fileAttachment = null) {
@@ -316,7 +335,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
             if (!fileAttachment && !d.original) continue;
             const body = Core.buildDiscordWebhookPayload({
               ...d,
-              attachmentName: fileAttachment?.filename || null
+              attachmentName: fileAttachment?.isImage ? fileAttachment.filename : null
             });
             const res = await enqueueDiscordWebhook(webhookUrl, body, fileAttachment);
             if (res?.ok) {
@@ -360,7 +379,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
       }
       const body = Core.buildDiscordWebhookPayload({
         ...d,
-        attachmentName: fileAttachment?.filename || null
+        attachmentName: fileAttachment?.isImage ? fileAttachment.filename : null
       });
       return enqueueDiscordWebhook(webhookUrl, body, fileAttachment);
     })()
