@@ -1,0 +1,380 @@
+/* --- Per-message BetterBLOX translate toggle icon --- */
+.it-translate-key {
+  flex: 0 0 auto;
+  align-self: center;
+  display: inline-grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: rgb(142, 142, 150);
+  cursor: pointer;
+  opacity: 0.78;
+  transition: opacity 0.15s ease, background-color 0.15s ease, color 0.15s ease;
+  -webkit-tap-highlight-color: transparent;
+  z-index: 2;
+}
+
+.it-translate-key--received {
+  margin: 0 2px 0 6px;
+}
+
+.it-translate-key--own {
+  margin: 0 6px 0 2px;
+}
+
+.it-translate-key svg {
+  width: 18px;
+  height: 18px;
+  display: block;
+  fill: none;
+  stroke: currentColor;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  stroke-width: 1.6;
+  pointer-events: none;
+}
+
+.it-translate-key:hover,
+.it-translate-key:focus-visible,
+.it-translate-key[aria-pressed="true"] {
+  opacity: 1;
+}
+
+.it-translate-key:hover {
+  background: rgba(142, 142, 150, 0.18);
+  color: rgb(220, 220, 226);
+}
+
+@media (prefers-color-scheme: light) {
+  .it-translate-key:hover {
+    color: rgb(38, 38, 38);
+  }
+}
+
+.it-translate-key:focus-visible {
+  outline: 2px solid #3797f0;
+  outline-offset: 1px;
+}
+
+/* Pressed (translated) state: filled accent bubbles with crisp white glyphs */
+.it-translate-key[aria-pressed="true"] {
+  color: #3797f0;
+}
+
+.it-translate-key[aria-pressed="true"] .it-translate-key__bubble {
+  fill: #3797f0;
+}
+
+.it-translate-key[aria-pressed="true"] .it-translate-key__glyph {
+  stroke: #ffffff;
+}
+
+/* Busy (translating) pulse */
+.it-translate-key[aria-busy="true"] {
+  cursor: progress;
+}
+
+.it-translate-key[aria-busy="true"] svg {
+  animation: it-translate-key-busy 0.9s ease-in-out infinite alternate;
+}
+
+@keyframes it-translate-key-busy {
+  from {
+    opacity: 1;
+  }
+  to {
+    opacity: 0.3;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .it-translate-key[aria-busy="true"] svg {
+    animation: none;
+    opacity: 0.5;
+  }
+}
+
+/* --- Draggable vertical divider between preview messages & active chat --- */
+.it-pane-resizer {
+  position: fixed;
+  width: 12px;
+  cursor: col-resize;
+  z-index: 9990;
+  touch-action: none;
+}
+
+.it-pane-resizer__line {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 5px;
+  width: 2px;
+  background: transparent;
+  transition: background-color 0.14s ease;
+}
+
+.it-pane-resizer:hover .it-pane-resizer__line,
+.it-pane-resizer--dragging .it-pane-resizer__line {
+  background: rgba(55, 151, 240, 0.9);
+}
+
+body.it-resizing,
+body.it-resizing * {
+  cursor: col-resize !important;
+  user-select: none !important;
+}
+
+/* --- Top bar Translate & Cog Webhook buttons --- */
+.it-header-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  margin-right: 4px;
+  flex: 0 0 auto;
+}
+
+.it-head-btn {
+  position: relative;
+  display: inline-grid;
+  place-items: center;
+  width: 36px;
+  height: 36px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  opacity: 0.88;
+  transition: background-color 0.14s ease, opacity 0.14s ease, color 0.14s ease;
+}
+
+.it-head-btn:hover,
+.it-head-btn[aria-expanded="true"] {
+  opacity: 1;
+  background: rgba(142, 142, 150, 0.18);
+}
+
+.it-head-btn:focus-visible {
+  outline: 2px solid #3797f0;
+  outline-offset: 1px;
+}
+
+.it-head-btn--active {
+  color: #3797f0;
+}
+
+.it-head-btn__dot {
+  display: none;
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #4ade80;
+  box-shadow: 0 0 0 2px #121212;
+}
+
+.it-head-btn--webhook-on .it-head-btn__dot {
+  display: block;
+}
+
+/* --- BetterBLOX-style anchored top-bar popover --- */
+.it-popover {
+  position: fixed;
+  z-index: 99999;
+  width: 292px;
+  box-sizing: border-box;
+  background: #1c1c1e;
+  color: #f5f5f5;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  border-radius: 12px;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  font-size: 13px;
+  overflow: hidden;
+  animation: it-pop-in 160ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+@keyframes it-pop-in {
+  from {
+    opacity: 0;
+    transform: translateY(-4px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+.it-pop-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 11px 13px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.09);
+}
+
+.it-pop-title {
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.it-pop-body {
+  padding: 10px 13px 12px;
+}
+
+.it-pop-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.it-pop-label {
+  display: block;
+  font-size: 11px;
+  color: #a1a1aa;
+  margin: 8px 0 4px;
+}
+
+.it-pop-body > .it-pop-label:first-child {
+  margin-top: 0;
+}
+
+.it-pop-hint {
+  margin: 0 0 8px;
+  font-size: 11px;
+  color: #a1a1aa;
+  line-height: 1.35;
+}
+
+.it-pop-input {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 7px 9px;
+  border-radius: 8px;
+  border: 1px solid #3a3a3c;
+  background: #121212;
+  color: #f5f5f5;
+  font-family: inherit;
+  font-size: 12px;
+}
+
+.it-pop-input:focus {
+  outline: none;
+  border-color: #3797f0;
+}
+
+.it-pop-hidden {
+  display: none !important;
+}
+
+.it-pop-link {
+  background: none;
+  border: 0;
+  padding: 0;
+  color: #60a5fa;
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.it-pop-link:hover {
+  text-decoration: underline;
+}
+
+.it-pop-actions {
+  display: flex;
+  gap: 8px;
+  margin-top: 10px;
+}
+
+.it-pop-btn {
+  flex: 1;
+  padding: 7px 10px;
+  border: 0;
+  border-radius: 8px;
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.it-pop-btn--primary {
+  background: #3797f0;
+  color: #fff;
+}
+
+.it-pop-btn--primary:hover {
+  background: #1d86e8;
+}
+
+.it-pop-btn--secondary {
+  background: #2c2c2e;
+  color: #f5f5f5;
+}
+
+.it-pop-btn--secondary:hover {
+  background: #3a3a3c;
+}
+
+.it-pop-status {
+  margin-top: 8px;
+  font-size: 11px;
+  min-height: 14px;
+  color: #a1a1aa;
+}
+
+.it-pop-status--ok {
+  color: #4ade80;
+}
+
+.it-pop-status--err {
+  color: #f87171;
+}
+
+.it-pop-switch {
+  position: relative;
+  display: inline-block;
+  width: 34px;
+  height: 19px;
+}
+
+.it-pop-switch input {
+  opacity: 0;
+  width: 0;
+  height: 0;
+}
+
+.it-pop-slider {
+  position: absolute;
+  inset: 0;
+  background: #3a3a3c;
+  border-radius: 999px;
+  cursor: pointer;
+  transition: background-color 0.15s;
+}
+
+.it-pop-slider::before {
+  content: "";
+  position: absolute;
+  width: 13px;
+  height: 13px;
+  left: 3px;
+  bottom: 3px;
+  background: #fff;
+  border-radius: 50%;
+  transition: transform 0.15s;
+}
+
+.it-pop-switch input:checked + .it-pop-slider {
+  background: #3797f0;
+}
+
+.it-pop-switch input:checked + .it-pop-slider::before {
+  transform: translateX(15px);
+}

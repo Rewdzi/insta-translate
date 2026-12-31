@@ -1,0 +1,879 @@
+(() => {
+  "use strict";
+
+  const Core = globalThis.InstaTranslateCore;
+  const UI = globalThis.InstaTranslateUI;
+  if (!Core) return;
+
+  const SVG_NS = "http://www.w3.org/2000/svg";
+
+  let settings = { ...Core.DEFAULT_SETTINGS };
+  let currentUrl = location.href;
+  let currentChatId = Core.getChatIdFromUrl(location.href);
+  let chatReadyAt = Date.now() + 2000;
+  let detectedPeerLang = null;
+
+  let processedNodes = new WeakMap();
+  let stateByButton = new WeakMap();
+  const sentWebhookKeys = new Set();
+  const localTranslators = new Map();
+  let localDetectorPromise = null;
+
+  const stats = {
+    chatFound: false,
+    candidatesFound: 0,
+    translatedCount: 0,
+    lastProvider: "",
+    lastError: ""
+  };
+
+  function withTimeout(promise, ms = 4000) {
+    return Promise.race([
+      promise,
+      new Promise((_, reject) => setTimeout(() => reject(new Error("timeout")), ms))
+    ]);
+  }
+
+  // --- Chrome Built-in On-Device Translator (Local, only when already downloaded) ---
+  async function getLocalDetector() {
+    if (typeof globalThis.LanguageDetector?.availability !== "function") return null;
+    if (!localDetectorPromise) {
+      localDetectorPromise = (async () => {
+        try {
+          const avail = await withTimeout(globalThis.LanguageDetector.availability(), 2000);
+          if (avail !== "available") return null;
+          return await withTimeout(globalThis.LanguageDetector.create(), 4000);
+        } catch {
+          localDetectorPromise = null;
+          return null;
+        }
+      })();
+    }
+    return localDetectorPromise;
+  }
+
+  async function translateWithLocal(text, targetLang) {
+    if (typeof globalThis.Translator?.availability !== "function") {
+      return { ok: false, reason: "local-unavailable" };
+    }
+    try {
+      const detector = await getLocalDetector();
+      if (!detector) return { ok: false, reason: "local-not-downloaded" };
+
+      const results = await withTimeout(detector.detect(Core.squeezeElongation(text)), 3000);
+      const top = results?.[0];
+      if (!top || !top.detectedLanguage || top.detectedLanguage === "und") {
+        return { ok: false, reason: "undetected" };
+      }
+
+      const src = Core.primaryLang(top.detectedLanguage);
+      if (src === Core.primaryLang(targetLang)) {
+        if ((top.confidence ?? 0) >= 0.78) {
+          return { ok: false, reason: "same", from: src };
+        }
+        return { ok: false, reason: "low-confidence" };
+      }
+
+      const pairKey = `${src}->${targetLang}`;
+      let translatorPromise = localTranslators.get(pairKey);
+      if (!translatorPromise) {
+        translatorPromise = (async () => {
+          const avail = await withTimeout(
+            globalThis.Translator.availability({ sourceLanguage: src, targetLanguage: targetLang }),
+            2000
+          );
+          if (avail !== "available") return null;
+          return await withTimeout(
+            globalThis.Translator.create({ sourceLanguage: src, targetLanguage: targetLang }),
+            4000
+          );
+        })().catch(() => {
+          localTranslators.delete(pairKey);
+          return null;
+        });
+        localTranslators.set(pairKey, translatorPromise);
+      }
+
+      const translator = await translatorPromise;
+      if (!translator) {
+        localTranslators.delete(pairKey);
+        return { ok: false, reason: "local-not-downloaded" };
+      }
+
+      const translated = String(await withTimeout(translator.translate(text), 4000)).trim();
+      if (!translated || Core.isEffectivelySame(text, translated)) {
+        return { ok: false, reason: "same", from: src };
+      }
+      return { ok: true, text: translated, from: src, provider: "Chrome Local" };
+    } catch {
+      return { ok: false, reason: "local-error" };
+    }
+  }
+
+  function sendRuntimeMessage(message) {
+    return new Promise((resolve) => {
+      try {
+        chrome.runtime.sendMessage(message, (res) => {
+          if (chrome.runtime.lastError) {
+            resolve({ ok: false, reason: "runtime-error", error: chrome.runtime.lastError.message });
+            return;
+          }
+          resolve(res || { ok: false, reason: "empty" });
+        });
+      } catch (err) {
+        resolve({ ok: false, reason: "runtime-error", error: String(err?.message || err) });
+      }
+    });
+  }
+
+  async function translateMessage(text, overrideTargetLang = null) {
+    const targetLang = overrideTargetLang || settings.targetLang || "en";
+    const provider = settings.provider || "auto";
+
+    if (provider === "auto" || provider === "local") {
+      const localRes = await translateWithLocal(text, targetLang);
+      if (localRes.ok || localRes.reason === "same") return localRes;
+      return sendRuntimeMessage({
+        type: "IT_TRANSLATE",
+        payload: { text, targetLang, provider: "google", deeplApiKey: "" }
+      });
+    }
+
+    if (provider === "deepl") {
+      const bgRes = await sendRuntimeMessage({
+        type: "IT_TRANSLATE",
+        payload: {
+          text,
+          targetLang,
+          provider: "deepl",
+          deeplApiKey: settings.deeplApiKey || ""
+        }
+      });
+      if (bgRes.ok || bgRes.reason === "same") return bgRes;
+      return translateWithLocal(text, targetLang);
+    }
+
+    const googleRes = await sendRuntimeMessage({
+      type: "IT_TRANSLATE",
+      payload: { text, targetLang, provider: "google", deeplApiKey: "" }
+    });
+    if (googleRes.ok || googleRes.reason === "same") return googleRes;
+    return translateWithLocal(text, targetLang);
+  }
+
+  // --- BetterBLOX Translate Key SVG Icon ---
+  function createTranslateIconSvg() {
+    const svg = document.createElementNS(SVG_NS, "svg");
+    svg.setAttribute("viewBox", "0 0 24 24");
+    svg.setAttribute("width", "18");
+    svg.setAttribute("height", "18");
+    svg.setAttribute("aria-hidden", "true");
+    svg.setAttribute("focusable", "false");
+
+    const paths = [
+      {
+        cls: "it-translate-key__bubble",
+        d: "M4 2h7a2 2 0 0 1 2 2v5.5a2 2 0 0 1-2 2H7.2L4.6 13.7v-2.2H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2z"
+      },
+      {
+        cls: "it-translate-key__glyph",
+        d: "M7.5 3.5v1M5 4.9h5M5.7 6.4c.8 1.8 2.2 2.9 3.9 3.4M9.3 6.4c-.8 1.8-2.2 2.9-3.9 3.4"
+      },
+      {
+        cls: "it-translate-key__bubble",
+        d: "M13 12.2h6.6V10l2.4 2.4v7.1a2 2 0 0 1-2 2H13a2 2 0 0 1-2-2v-5.3a2 2 0 0 1 2-2z"
+      },
+      {
+        cls: "it-translate-key__glyph",
+        d: "M14.2 19.6l2.3-5.6 2.3 5.6M15 17.7h3"
+      },
+      {
+        cls: "",
+        d: "M15.6 3.2a5 5 0 0 1 4.9 4.4M17 1.9l-1.4 1.3 1.4 1.3M3.4 15a5 5 0 0 0 4.9 5.2M6.9 18.9l1.4 1.3-1.4 1.3"
+      }
+    ];
+
+    for (const p of paths) {
+      const path = document.createElementNS(SVG_NS, "path");
+      if (p.cls) path.setAttribute("class", p.cls);
+      path.setAttribute("d", p.d);
+      svg.appendChild(path);
+    }
+    return svg;
+  }
+
+  // --- Instagram Direct DOM Discovery ---
+  function findChatContainer() {
+    const grids = Array.from(document.querySelectorAll('div[role="grid"]')).filter((g) => {
+      const rect = g.getBoundingClientRect();
+      return rect.width > 200 && rect.height > 150 && g.querySelector('div[role="row"]');
+    });
+    if (grids.length > 0) {
+      grids.sort((a, b) => {
+        const aLabel = (a.getAttribute("aria-label") || "").toLowerCase();
+        const bLabel = (b.getAttribute("aria-label") || "").toLowerCase();
+        const aMsg = aLabel.includes("message") || aLabel.includes("conversation") ? 1 : 0;
+        const bMsg = bLabel.includes("message") || bLabel.includes("conversation") ? 1 : 0;
+        if (aMsg !== bMsg) return bMsg - aMsg;
+        return b.getBoundingClientRect().right - a.getBoundingClientRect().right;
+      });
+      return grids[0];
+    }
+
+    const composer = document.querySelector(
+      'div[contenteditable="true"][role="textbox"], div[aria-label="Message"][contenteditable="true"]'
+    );
+    if (composer) {
+      let node = composer.parentElement;
+      while (node && node !== document.body) {
+        if (node.querySelector("nav")) break;
+        if (node.querySelector('div[role="row"]') || node.querySelectorAll('div[dir="auto"]').length >= 2) {
+          return node;
+        }
+        node = node.parentElement;
+      }
+    }
+
+    return null;
+  }
+
+  function getChatTitle() {
+    const main = document.querySelector('div[role="main"]') || document.body;
+    const heading = main.querySelector("header h1, header h2, header a span[dir='auto'], header span[dir='auto']");
+    const text = heading?.textContent?.trim();
+    return text && text.length <= 80 ? text : "Instagram Direct";
+  }
+
+  function isCandidateMessageNode(el) {
+    if (!el || el.nodeType !== Node.ELEMENT_NODE) return false;
+    if (
+      el.closest(
+        ".it-translate-key, [contenteditable='true'], [role='textbox'], form, nav, header, footer, button, a, time, [role='heading'], [aria-hidden='true']"
+      )
+    ) {
+      return false;
+    }
+    if (/^H[1-6]$/.test(el.tagName)) return false;
+    if (el.querySelector('[dir="auto"]')) return false;
+    if (el.closest('div[role="list"][aria-label]')) return false;
+    const text = el.textContent?.trim() || "";
+    if (!text) return false;
+    return true;
+  }
+
+  function findMessageNodes(container) {
+    if (!container) return [];
+    const out = [];
+    const seen = new Set();
+
+    const rows = container.querySelectorAll('div[role="row"]');
+    const roots = rows.length > 0 ? Array.from(rows) : [container];
+
+    for (const root of roots) {
+      const candidates = root.querySelectorAll('div[dir="auto"], span[dir="auto"]');
+      for (const el of candidates) {
+        if (!seen.has(el) && isCandidateMessageNode(el)) {
+          seen.add(el);
+          out.push(el);
+        }
+      }
+    }
+    return out;
+  }
+
+  function isVisibleBackground(bg) {
+    if (!bg || bg === "transparent") return false;
+    const m = /rgba?\(\s*\d+\s*,\s*\d+\s*,\s*\d+(?:\s*,\s*([\d.]+))?\s*\)/.exec(bg);
+    if (!m) return true;
+    return m[1] === undefined || parseFloat(m[1]) > 0.05;
+  }
+
+  function hasBubbleSurface(style) {
+    if (isVisibleBackground(style.backgroundColor)) return true;
+    if (style.backgroundImage && style.backgroundImage !== "none") return true;
+    if ((parseFloat(style.borderTopWidth) || 0) >= 1 && style.borderTopStyle !== "none") return true;
+    return false;
+  }
+
+  function maxCornerRadius(style) {
+    return Math.max(
+      parseFloat(style.borderTopLeftRadius) || 0,
+      parseFloat(style.borderTopRightRadius) || 0,
+      parseFloat(style.borderBottomLeftRadius) || 0,
+      parseFloat(style.borderBottomRightRadius) || 0
+    );
+  }
+
+  function findBubbleHost(el, chatContainer) {
+    const chatRect = chatContainer.getBoundingClientRect();
+    const maxBubbleWidth = chatRect.width * 0.85;
+    let best = null;
+    let cur = el;
+    let depth = 0;
+
+    while (cur && cur !== chatContainer && depth < 7) {
+      if (cur.getAttribute("role") === "row") break;
+      const rect = cur.getBoundingClientRect();
+      if (rect.width > maxBubbleWidth) break;
+      const style = getComputedStyle(cur);
+      if (maxCornerRadius(style) >= 6 && hasBubbleSurface(style)) {
+        best = cur;
+      }
+      cur = cur.parentElement;
+      depth += 1;
+    }
+
+    return best || el;
+  }
+
+  function detectIsOwnMessage(bubbleEl, chatContainer) {
+    const chatRect = chatContainer.getBoundingClientRect();
+    const bubbleRect = bubbleEl.getBoundingClientRect();
+    if (chatRect.width <= 0 || bubbleRect.width <= 0) return false;
+    const leftGap = bubbleRect.left - chatRect.left;
+    const rightGap = chatRect.right - bubbleRect.right;
+    // Sent messages hug the right side; received messages hug the left side
+    return rightGap + 12 < leftGap;
+  }
+
+  function findHoverToolbarForRow(row, anchor, btn, own) {
+    if (!row) return null;
+    const anchorRect = anchor.getBoundingClientRect();
+    const anchorMidX = anchorRect.left + anchorRect.width * 0.5;
+    const actionBtns = Array.from(row.querySelectorAll('button, [role="button"]')).filter((b) => {
+      if (b === btn || b.classList.contains("it-translate-key")) return false;
+      if (anchor.contains(b)) return false;
+      const r = b.getBoundingClientRect();
+      if (!(r.width > 12 && r.width <= 48 && r.height > 12 && r.height <= 48)) return false;
+      // Only match hover icons on the message's gutter side (never the left-side sender avatar!)
+      return own ? r.right <= anchorMidX : r.left >= anchorMidX;
+    });
+    if (actionBtns.length === 0) return null;
+
+    // Walk up from the first hover button to find the compact toolbar container holding them
+    // without climbing into anything that contains the bubble anchor or our translate button.
+    let toolbar = actionBtns[0];
+    while (toolbar.parentElement && toolbar.parentElement !== row) {
+      const parent = toolbar.parentElement;
+      if (parent.contains(anchor) || parent.contains(btn)) break;
+      const pr = parent.getBoundingClientRect();
+      if (pr.width > 220 || pr.height > 64) break;
+      toolbar = parent;
+    }
+    return toolbar;
+  }
+
+  function nudgeHoverToolbarOutside(state) {
+    const { btn, slot, own } = state;
+    if (!btn?.isConnected || !slot?.anchor?.isConnected) return;
+    const row = slot.anchor.closest('div[role="row"]');
+    const toolbar = findHoverToolbarForRow(row, slot.anchor, btn, own);
+    if (!toolbar) return;
+
+    const btnRect = btn.getBoundingClientRect();
+    const barRect = toolbar.getBoundingClientRect();
+    if (btnRect.width === 0 || barRect.width === 0) return;
+
+    // Only adjust if vertically overlapping the translate icon's band
+    if (barRect.bottom < btnRect.top - 8 || barRect.top > btnRect.bottom + 8) return;
+
+    const currentShift = Number(toolbar.dataset.itShift || 0);
+    const naturalLeft = barRect.left - currentShift;
+    const naturalRight = barRect.right - currentShift;
+
+    if (!own) {
+      // Received: toolbar must sit to the RIGHT of btn
+      if (naturalLeft < btnRect.right + 4) {
+        const shift = Math.ceil(btnRect.right + 4 - naturalLeft);
+        if (shift !== currentShift) {
+          toolbar.style.translate = `${shift}px 0`;
+          toolbar.dataset.itShift = String(shift);
+        }
+      } else if (currentShift !== 0) {
+        toolbar.style.translate = "";
+        delete toolbar.dataset.itShift;
+      }
+    } else {
+      // Sent: toolbar must sit to the LEFT of btn
+      if (naturalRight > btnRect.left - 4) {
+        const shift = -Math.ceil(naturalRight - (btnRect.left - 4));
+        if (shift !== currentShift) {
+          toolbar.style.translate = `${shift}px 0`;
+          toolbar.dataset.itShift = String(shift);
+        }
+      } else if (currentShift !== 0) {
+        toolbar.style.translate = "";
+        delete toolbar.dataset.itShift;
+      }
+    }
+  }
+
+  function findFlexRowSlot(bubbleEl, chatContainer) {
+    const chatRect = chatContainer.getBoundingClientRect();
+    const bubbleRect = bubbleEl.getBoundingClientRect();
+    const maxSlotWidth = chatRect.width * 0.88;
+    let cur = bubbleEl;
+    let depth = 0;
+
+    while (cur && cur.parentElement && cur.parentElement !== chatContainer && depth < 10) {
+      if (cur.getAttribute("role") === "row") break;
+      const parent = cur.parentElement;
+      const curRect = cur.getBoundingClientRect();
+      if (curRect.width > maxSlotWidth) break;
+
+      const pStyle = getComputedStyle(parent);
+      const isFlex = pStyle.display === "flex" || pStyle.display === "inline-flex";
+      const isHoriz = pStyle.flexDirection === "row" || pStyle.flexDirection === "row-reverse";
+      const pRect = parent.getBoundingClientRect();
+
+      if (isFlex && isHoriz && pRect.width > bubbleRect.width + 24) {
+        return {
+          flexRow: parent,
+          anchor: cur,
+          reversed: pStyle.flexDirection === "row-reverse"
+        };
+      }
+      cur = parent;
+      depth += 1;
+    }
+
+    return null;
+  }
+
+  function insertPositionForSide(own, reversed) {
+    // Visual right for received (!own), visual left for sent (own)
+    const wantVisualRight = !own;
+    if (reversed) {
+      return wantVisualRight ? "beforebegin" : "afterend";
+    }
+    return wantVisualRight ? "afterend" : "beforebegin";
+  }
+
+  function keepButtonAdjacent(state) {
+    const { btn, slot, own } = state;
+    if (!btn || !slot?.anchor?.isConnected) return;
+    const pos = insertPositionForSide(own, slot.reversed);
+    const expectedSibling = pos === "afterend" ? slot.anchor.nextElementSibling : slot.anchor.previousElementSibling;
+    if (expectedSibling !== btn) {
+      slot.anchor.insertAdjacentElement(pos, btn);
+    }
+    nudgeHoverToolbarOutside(state);
+  }
+
+  function cloneChildrenFragment(el) {
+    const frag = document.createDocumentFragment();
+    for (const child of Array.from(el.childNodes)) {
+      if (child.nodeType === Node.ELEMENT_NODE && child.classList?.contains("it-translate-key")) {
+        continue;
+      }
+      frag.appendChild(child.cloneNode(true));
+    }
+    return frag;
+  }
+
+  function getCleanText(el) {
+    let text = "";
+    for (const child of Array.from(el.childNodes)) {
+      if (child.nodeType === Node.ELEMENT_NODE && child.classList?.contains("it-translate-key")) {
+        continue;
+      }
+      text += child.textContent || "";
+    }
+    return text.trim();
+  }
+
+  function attachTranslateKey(el, bubbleEl, chatContainer, state) {
+    const slot = findFlexRowSlot(bubbleEl, chatContainer);
+    if (!slot) return null;
+    state.slot = slot;
+
+    // Avoid duplicating a button if another text node already owns this bubble slot
+    const pos = insertPositionForSide(state.own, slot.reversed);
+    const adjacent = pos === "afterend" ? slot.anchor.nextElementSibling : slot.anchor.previousElementSibling;
+    let btn = adjacent?.classList?.contains("it-translate-key") ? adjacent : null;
+
+    if (!btn) {
+      btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = `it-translate-key ${state.own ? "it-translate-key--own" : "it-translate-key--received"}`;
+      btn.appendChild(createTranslateIconSvg());
+      btn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        ev.preventDefault();
+        handleToggleClick(el, bubbleEl, state, btn);
+      });
+      slot.anchor.insertAdjacentElement(pos, btn);
+    } else {
+      btn.classList.toggle("it-translate-key--own", state.own);
+      btn.classList.toggle("it-translate-key--received", !state.own);
+    }
+    state.btn = btn;
+    stateByButton.set(btn, state);
+    renderMessageState(el, bubbleEl, state);
+    nudgeHoverToolbarOutside(state);
+    return btn;
+  }
+
+  function renderMessageState(el, bubbleEl, state) {
+    const btn = state.btn;
+    const btnInsideEl = btn && btn.parentElement === el;
+
+    if (state.showingTranslated && state.translated) {
+      el.textContent = state.translated;
+      if (btnInsideEl) el.appendChild(btn);
+      el.dataset.itState = "translated";
+      if (btn) {
+        btn.setAttribute("aria-pressed", "true");
+        btn.setAttribute("aria-busy", "false");
+        btn.setAttribute("aria-label", "Show original message");
+        btn.title = `Translated via ${state.provider || "InstaTranslate"} — click for original`;
+      }
+    } else {
+      if (el.dataset.itState === "translated") {
+        el.textContent = "";
+        if (state.originalFragment) {
+          el.appendChild(state.originalFragment.cloneNode(true));
+        } else {
+          el.textContent = state.original;
+        }
+        if (btnInsideEl) el.appendChild(btn);
+      }
+      el.dataset.itState = "original";
+      if (btn) {
+        btn.setAttribute("aria-pressed", "false");
+        btn.setAttribute("aria-busy", state.busy ? "true" : "false");
+        btn.setAttribute("aria-label", "Translate message");
+        btn.title = state.busy ? "Translating..." : "Translate message";
+      }
+    }
+  }
+
+  async function handleToggleClick(el, bubbleEl, state, btn) {
+    if (state.busy) return;
+
+    // Already have a translation -> instant toggle
+    if (state.translated) {
+      state.showingTranslated = !state.showingTranslated;
+      renderMessageState(el, bubbleEl, state);
+      return;
+    }
+
+    // On-demand translation (e.g. clicking the icon on a message you sent)
+    state.busy = true;
+    renderMessageState(el, bubbleEl, state);
+
+    let res = await translateMessage(state.original);
+
+    // If user clicked translate on their own message and it's already in targetLang,
+    // try translating it into the chat partner's detected language!
+    if (!res.ok && res.reason === "same" && detectedPeerLang && Core.primaryLang(detectedPeerLang) !== Core.primaryLang(settings.targetLang)) {
+      res = await translateMessage(state.original, detectedPeerLang);
+    }
+
+    state.busy = false;
+    if (!el.isConnected) return;
+
+    if (res.ok) {
+      state.translated = res.text;
+      state.provider = res.provider;
+      state.showingTranslated = true;
+      stats.translatedCount += 1;
+      stats.lastProvider = res.provider || "";
+      stats.lastError = "";
+    } else if (res.reason !== "same") {
+      stats.lastError = res.error || res.reason || "translation failed";
+    }
+
+    renderMessageState(el, bubbleEl, state);
+  }
+
+  function maybeSendWebhook(original, translated, fromLang, provider) {
+    if (!settings.webhookEnabled) return;
+    if (!Core.normalizeDiscordWebhookUrl(settings.webhookUrl)) return;
+    if (settings.webhookScope === "current" && settings.webhookChatId && settings.webhookChatId !== currentChatId) {
+      return;
+    }
+
+    const dedupeKey = `${currentChatId || ""}|${original}`;
+    if (sentWebhookKeys.has(dedupeKey)) return;
+    sentWebhookKeys.add(dedupeKey);
+    if (sentWebhookKeys.size > 400) {
+      sentWebhookKeys.delete(sentWebhookKeys.values().next().value);
+    }
+
+    sendRuntimeMessage({
+      type: "IT_WEBHOOK_SEND",
+      payload: {
+        webhookUrl: settings.webhookUrl,
+        data: {
+          chatTitle: getChatTitle(),
+          sender: "",
+          original,
+          translated,
+          fromLang,
+          toLang: settings.targetLang || "en",
+          provider
+        }
+      }
+    });
+  }
+
+  async function processMessageNode(el, chatContainer, isLive) {
+    if (!settings.enabled) return;
+    const rawText = getCleanText(el);
+    if (!rawText) return;
+
+    const existing = processedNodes.get(el);
+    if (existing && (existing.original === rawText || existing.translated === rawText)) {
+      if (existing.btn) keepButtonAdjacent(existing);
+      return;
+    }
+
+    if (!Core.isWorthTranslating(rawText)) {
+      processedNodes.set(el, { original: rawText, skipped: true });
+      return;
+    }
+
+    const bubbleEl = findBubbleHost(el, chatContainer);
+    const own = detectIsOwnMessage(bubbleEl, chatContainer);
+
+    const state = {
+      original: rawText,
+      originalFragment: cloneChildrenFragment(el),
+      translated: null,
+      showingTranslated: false,
+      busy: false,
+      own,
+      provider: null,
+      btn: null,
+      slot: null
+    };
+    processedNodes.set(el, state);
+
+    // Place the BetterBLOX translate icon as a flex sibling outside the bubble (never touches bubble overflow!)
+    attachTranslateKey(el, bubbleEl, chatContainer, state);
+
+    // Own (sent) messages stay in original text until clicked
+    if (own) return;
+
+    // Received messages auto-translate immediately
+    state.busy = true;
+    renderMessageState(el, bubbleEl, state);
+
+    const res = await translateMessage(rawText);
+    state.busy = false;
+    if (!el.isConnected) return;
+
+    if (!res.ok) {
+      if (res.reason !== "same") {
+        stats.lastError = res.error || res.reason || "translation failed";
+        console.debug("[InstaTranslate] failed:", res);
+        processedNodes.delete(el);
+      }
+      renderMessageState(el, bubbleEl, state);
+      return;
+    }
+
+    if (res.from && Core.primaryLang(res.from) !== Core.primaryLang(settings.targetLang)) {
+      detectedPeerLang = Core.primaryLang(res.from);
+    }
+
+    stats.translatedCount += 1;
+    stats.lastProvider = res.provider || "";
+    stats.lastError = "";
+
+    state.translated = res.text;
+    state.provider = res.provider;
+    state.showingTranslated = true;
+
+    renderMessageState(el, bubbleEl, state);
+
+    if (isLive) {
+      maybeSendWebhook(rawText, res.text, res.from, res.provider);
+    }
+  }
+
+  let scanTimer = null;
+  const uiController = UI
+    ? UI.createUIController({
+        getSettings: () => settings,
+        updateSettings: (patch) => {
+          settings = { ...settings, ...patch };
+          chrome.storage.local.set(patch);
+        },
+        getStats: () => stats,
+        getChatId: () => Core.getChatIdFromUrl(location.href),
+        triggerRescan: () => {
+          restoreAllToOriginal();
+          scheduleScan(false);
+        },
+        sendWebhookTest: (webhookUrl) =>
+          sendRuntimeMessage({ type: "IT_WEBHOOK_TEST", payload: { webhookUrl } })
+      })
+    : null;
+
+  function scheduleScan(isLive) {
+    if (!Core.isInstagramDirectUrl(location.href)) {
+      uiController?.sync(null);
+      return;
+    }
+    if (scanTimer) clearTimeout(scanTimer);
+    scanTimer = setTimeout(() => {
+      scanTimer = null;
+      const container = findChatContainer();
+      stats.chatFound = Boolean(container);
+      uiController?.sync(container);
+      if (!settings.enabled || !container) return;
+
+      const liveNow = isLive && Date.now() >= chatReadyAt;
+      const nodes = findMessageNodes(container);
+      stats.candidatesFound = nodes.length;
+      for (const el of nodes) {
+        processMessageNode(el, container, liveNow);
+      }
+    }, 150);
+  }
+
+  function restoreAllToOriginal() {
+    for (const btn of document.querySelectorAll(".it-translate-key")) {
+      btn.remove();
+    }
+    for (const el of document.querySelectorAll("[data-it-state]")) {
+      const state = processedNodes.get(el);
+      if (state?.originalFragment) {
+        el.textContent = "";
+        el.appendChild(state.originalFragment.cloneNode(true));
+      } else if (state?.original) {
+        el.textContent = state.original;
+      }
+      delete el.dataset.itState;
+    }
+    for (const shifted of document.querySelectorAll("[data-it-shift]")) {
+      shifted.style.translate = "";
+      delete shifted.dataset.itShift;
+    }
+    processedNodes = new WeakMap();
+    stateByButton = new WeakMap();
+    stats.translatedCount = 0;
+  }
+
+  function handleUrlChange() {
+    if (location.href === currentUrl) return;
+    currentUrl = location.href;
+    const nextChatId = Core.getChatIdFromUrl(currentUrl);
+    if (nextChatId !== currentChatId) {
+      currentChatId = nextChatId;
+      detectedPeerLang = null;
+      chatReadyAt = Date.now() + 2000;
+      stats.translatedCount = 0;
+      stats.candidatesFound = 0;
+      stats.lastError = "";
+      uiController?.closePopover();
+    }
+    if (Core.isInstagramDirectUrl(currentUrl)) {
+      scheduleScan(false);
+    } else {
+      uiController?.sync(null);
+    }
+  }
+
+  chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+    if (!message || typeof message.type !== "string") return false;
+    if (message.type === "IT_STATUS") {
+      sendResponse({
+        ok: true,
+        isDirect: Core.isInstagramDirectUrl(location.href),
+        chatId: Core.getChatIdFromUrl(location.href),
+        enabled: settings.enabled,
+        ...stats
+      });
+      return false;
+    }
+    if (message.type === "IT_RESCAN") {
+      restoreAllToOriginal();
+      scheduleScan(false);
+      sendResponse({ ok: true });
+      return false;
+    }
+    return false;
+  });
+
+  chrome.storage.local.get(Core.DEFAULT_SETTINGS, (stored) => {
+    settings = { ...Core.DEFAULT_SETTINGS, ...stored };
+    if (Core.isInstagramDirectUrl(location.href)) {
+      scheduleScan(false);
+      setTimeout(() => scheduleScan(false), 1200);
+      setTimeout(() => scheduleScan(false), 2800);
+    }
+  });
+
+  chrome.storage.onChanged.addListener((changes, area) => {
+    if (area !== "local") return;
+    const prevLang = settings.targetLang;
+    const prevProvider = settings.provider;
+    for (const [k, v] of Object.entries(changes)) {
+      settings[k] = v.newValue;
+    }
+    if (!settings.enabled) {
+      restoreAllToOriginal();
+    } else if (Core.isInstagramDirectUrl(location.href)) {
+      if (settings.targetLang !== prevLang || settings.provider !== prevProvider) {
+        restoreAllToOriginal();
+      }
+      scheduleScan(false);
+    }
+    uiController?.refreshIcons();
+  });
+
+  function nudgeRowHoverToolbars(target) {
+    if (!settings.enabled || !Core.isInstagramDirectUrl(location.href)) return;
+    const row = target?.closest?.('div[role="row"]');
+    if (!row) return;
+    const btns = row.querySelectorAll(".it-translate-key");
+    if (btns.length === 0) return;
+    const run = () => {
+      for (const btn of btns) {
+        const st = stateByButton.get(btn);
+        if (st) {
+          keepButtonAdjacent(st);
+          nudgeHoverToolbarOutside(st);
+        }
+      }
+    };
+    requestAnimationFrame(run);
+    setTimeout(run, 60);
+  }
+
+  document.body.addEventListener(
+    "pointerover",
+    (ev) => {
+      nudgeRowHoverToolbars(ev.target);
+    },
+    true
+  );
+
+  const observer = new MutationObserver((mutations) => {
+    if (!Core.isInstagramDirectUrl(location.href)) return;
+    let shouldScan = false;
+    for (const m of mutations) {
+      if (m.addedNodes.length > 0) {
+        if (
+          m.addedNodes.length === 1 &&
+          m.addedNodes[0]?.nodeType === Node.ELEMENT_NODE &&
+          (m.addedNodes[0].classList?.contains("it-translate-key") ||
+            m.addedNodes[0].classList?.contains("it-header-controls") ||
+            m.addedNodes[0].classList?.contains("it-popover") ||
+            m.addedNodes[0].classList?.contains("it-pane-resizer"))
+        ) {
+          continue;
+        }
+        shouldScan = true;
+        if (settings.enabled) nudgeRowHoverToolbars(m.target);
+      }
+    }
+    if (shouldScan) scheduleScan(true);
+  });
+
+  observer.observe(document.body, { childList: true, subtree: true });
+  setInterval(handleUrlChange, 600);
+})();

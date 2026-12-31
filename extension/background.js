@@ -1,0 +1,218 @@
+importScripts("core.js");
+
+const Core = globalThis.InstaTranslateCore;
+const translationCache = new Map();
+const MAX_CACHE = 500;
+
+function cacheGet(key) {
+  return translationCache.get(key) ?? null;
+}
+
+function cacheSet(key, val) {
+  translationCache.delete(key);
+  translationCache.set(key, val);
+  if (translationCache.size > MAX_CACHE) {
+    translationCache.delete(translationCache.keys().next().value);
+  }
+}
+
+function mapDeepLTarget(lang) {
+  const lower = String(lang || "en").toLowerCase();
+  if (lower === "en") return "EN-US";
+  if (lower === "pt") return "PT-BR";
+  if (lower === "zh-hant" || lower === "zh-tw") return "ZH-HANT";
+  if (lower === "zh" || lower === "zh-cn") return "ZH-HANS";
+  return lower.split("-")[0].toUpperCase();
+}
+
+async function translateWithDeepL(text, targetLang, apiKey) {
+  const key = String(apiKey || "").trim();
+  if (!key) {
+    return { ok: false, reason: "no-key", error: "DeepL API key is missing" };
+  }
+  const isFree = key.endsWith(":fx");
+  const endpoint = isFree
+    ? "https://api-free.deepl.com/v2/translate"
+    : "https://api.deepl.com/v2/translate";
+
+  const body = new URLSearchParams();
+  body.append("text", text);
+  body.append("target_lang", mapDeepLTarget(targetLang));
+
+  const res = await fetch(endpoint, {
+    method: "POST",
+    headers: {
+      Authorization: `DeepL-Auth-Key ${key}`,
+      "Content-Type": "application/x-www-form-urlencoded"
+    },
+    body: body.toString(),
+    signal: AbortSignal.timeout(12000)
+  });
+
+  if (!res.ok) {
+    return { ok: false, reason: `deepl-http-${res.status}`, error: `DeepL HTTP ${res.status}` };
+  }
+
+  const data = await res.json();
+  const item = data?.translations?.[0];
+  if (!item || typeof item.text !== "string") {
+    return { ok: false, reason: "deepl-empty" };
+  }
+
+  const detected = (item.detected_source_language || "").toLowerCase();
+  if (detected && Core.primaryLang(detected) === Core.primaryLang(targetLang)) {
+    return { ok: false, reason: "same", from: detected };
+  }
+  if (Core.isEffectivelySame(text, item.text)) {
+    return { ok: false, reason: "same", from: detected };
+  }
+
+  return {
+    ok: true,
+    text: item.text.trim(),
+    from: detected || null,
+    provider: "DeepL"
+  };
+}
+
+async function translateWithGoogle(text, targetLang) {
+  const url =
+    `https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto` +
+    `&tl=${encodeURIComponent(targetLang)}&dt=t&q=${encodeURIComponent(text)}`;
+
+  const res = await fetch(url, {
+    method: "GET",
+    signal: AbortSignal.timeout(10000)
+  });
+
+  if (!res.ok) {
+    return { ok: false, reason: `google-http-${res.status}`, error: `Google HTTP ${res.status}` };
+  }
+
+  const data = await res.json();
+  const segments = Array.isArray(data?.[0]) ? data[0] : [];
+  const translated = segments.map((seg) => (Array.isArray(seg) ? seg[0] : "")).join("").trim();
+  const detected = typeof data?.[2] === "string" ? data[2].toLowerCase() : null;
+
+  if (!translated) {
+    return { ok: false, reason: "google-empty" };
+  }
+  if (detected && Core.primaryLang(detected) === Core.primaryLang(targetLang)) {
+    return { ok: false, reason: "same", from: detected };
+  }
+  if (Core.isEffectivelySame(text, translated)) {
+    return { ok: false, reason: "same", from: detected };
+  }
+
+  return {
+    ok: true,
+    text: translated,
+    from: detected,
+    provider: "Google Translate"
+  };
+}
+
+async function handleTranslate({ text, targetLang, provider, deeplApiKey }) {
+  const cacheKey = `${provider}|${targetLang}|${text}`;
+  const cached = cacheGet(cacheKey);
+  if (cached) return cached;
+
+  let result = { ok: false, reason: "failed" };
+
+  if (provider === "deepl") {
+    try {
+      result = await translateWithDeepL(text, targetLang, deeplApiKey);
+    } catch (err) {
+      result = { ok: false, reason: "deepl-network", error: String(err?.message || err) };
+    }
+    if (!result.ok && result.reason !== "same") {
+      try {
+        result = await translateWithGoogle(text, targetLang);
+      } catch (err) {
+        result = { ok: false, reason: "google-network", error: String(err?.message || err) };
+      }
+    }
+  } else {
+    try {
+      result = await translateWithGoogle(text, targetLang);
+    } catch (err) {
+      result = { ok: false, reason: "google-network", error: String(err?.message || err) };
+    }
+  }
+
+  if (result.ok || result.reason === "same") {
+    cacheSet(cacheKey, result);
+  }
+  return result;
+}
+
+async function postDiscordWebhook(webhookUrl, payload) {
+  const normalized = Core.normalizeDiscordWebhookUrl(webhookUrl);
+  if (!normalized) {
+    return { ok: false, error: "Invalid Discord webhook URL" };
+  }
+
+  const res = await fetch(normalized, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+    credentials: "omit",
+    signal: AbortSignal.timeout(10000)
+  });
+
+  if (res.status === 429) {
+    let retryAfterMs = 1500;
+    try {
+      const body = await res.json();
+      if (typeof body?.retry_after === "number") {
+        retryAfterMs = Math.ceil(body.retry_after * 1000);
+      }
+    } catch {}
+    return { ok: false, rateLimited: true, retryAfterMs, status: 429 };
+  }
+
+  if (!res.ok) {
+    return { ok: false, status: res.status, error: `Discord returned HTTP ${res.status}` };
+  }
+
+  return { ok: true, status: res.status };
+}
+
+chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+  if (!message || typeof message.type !== "string") return false;
+
+  if (message.type === "IT_TRANSLATE") {
+    handleTranslate(message.payload)
+      .then(sendResponse)
+      .catch((err) => sendResponse({ ok: false, reason: "error", error: String(err?.message || err) }));
+    return true;
+  }
+
+  if (message.type === "IT_WEBHOOK_SEND") {
+    const { webhookUrl, data } = message.payload || {};
+    const body = Core.buildDiscordWebhookPayload(data || {});
+    postDiscordWebhook(webhookUrl, body)
+      .then(sendResponse)
+      .catch((err) => sendResponse({ ok: false, error: String(err?.message || err) }));
+    return true;
+  }
+
+  if (message.type === "IT_WEBHOOK_TEST") {
+    const { webhookUrl } = message.payload || {};
+    const body = Core.buildDiscordWebhookPayload({
+      chatTitle: "InstaTranslate Test",
+      sender: "Test Message",
+      original: "Hola, ¿cómo estás?",
+      translated: "Hi, how are you?",
+      fromLang: "es",
+      toLang: "en",
+      provider: "Test"
+    });
+    postDiscordWebhook(webhookUrl, body)
+      .then(sendResponse)
+      .catch((err) => sendResponse({ ok: false, error: String(err?.message || err) }));
+    return true;
+  }
+
+  return false;
+});
