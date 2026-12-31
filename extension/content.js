@@ -328,7 +328,7 @@
     if (!el || el.nodeType !== Node.ELEMENT_NODE) return false;
     if (
       el.closest(
-        ".it-translate-key, [contenteditable='true'], [role='textbox'], form, nav, header, footer, button, a, time, [role='heading'], [aria-hidden='true']"
+        ".it-translate-key, [contenteditable='true'], [role='textbox'], [role='dialog'], [role='alert'], [role='status'], form, nav, header, footer, button, a, time, [role='heading'], [aria-hidden='true']"
       )
     ) {
       return false;
@@ -337,7 +337,7 @@
     if (el.querySelector('[dir="auto"]')) return false;
     if (el.closest('div[role="list"][aria-label]')) return false;
     const text = el.textContent?.trim() || "";
-    if (!text) return false;
+    if (!text || Core.isInstagramUiLabel(text)) return false;
     return true;
   }
 
@@ -873,11 +873,9 @@
     return null;
   }
 
-  const UI_META_RE = /^(?:seen(?:\s+.*)?|sent(?:\s+\d+\s*[smhdw]\s+ago|\s+just\s+now)?|delivered|typing\.{0,3}|active\s+.*|you replied to.*|replied to .*|unsent a message)$/i;
-
   function isRealChatMessage(el, bubbleEl, text) {
     const trimmed = String(text || "").trim();
-    if (!trimmed || UI_META_RE.test(trimmed)) return false;
+    if (!trimmed || Core.isInstagramUiLabel(trimmed)) return false;
     // If our translate button attached to this message, it is guaranteed to be a real chat bubble
     if (processedNodes.get(el)?.btn) return true;
     // Accept either a distinct styled bubble ancestor OR el itself styled as a bubble (common on IG sent messages!)

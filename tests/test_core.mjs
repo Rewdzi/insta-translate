@@ -181,3 +181,11 @@ test("giphyGifUrlFromMedia extracts animated GIF URL from GIPHY mp4/webp URLs", 
   );
   assert.equal(Core.giphyGifUrlFromMedia("https://scontent.cdninstagram.com/v/photo.jpg"), null);
 });
+
+test("isInstagramUiLabel filters Instagram banners like Editing message and Replying to", () => {
+  assert.equal(Core.isInstagramUiLabel("Editing message"), true);
+  assert.equal(Core.isInstagramUiLabel("Edited"), true);
+  assert.equal(Core.isInstagramUiLabel("Replying to @user"), true);
+  assert.equal(Core.isInstagramUiLabel("Seen 2m ago"), true);
+  assert.equal(Core.isInstagramUiLabel("Hola amigo"), false);
+});

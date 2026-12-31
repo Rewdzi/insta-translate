@@ -46,6 +46,7 @@
   const WORD_RE = /[\p{L}\p{M}'’]+/gu;
   const CJK_RE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u;
   const TIME_ONLY_RE = /^\d{1,2}:\d{2}(?:\s*[ap]\.?m\.?)?$/i;
+  const IG_UI_LABEL_RE = /^(?:editing message|edited|replying to(?:\s+.*)?|you replied to(?:\s+.*)?|replied to(?:\s+.*)?|seen(?:\s+.*)?|sent(?:\s+\d+\s*[smhdw]\s+ago|\s+just\s+now)?|delivered|typing\.{0,3}|active\s+.*|you unsent a message|unsent a message)$/i;
   const UNIVERSAL_SLANG = new Set(
     "ok okay kk lol lmao lmfao rofl xd xdd haha hahaha hehe gg ez wp gl hf ty thx tysm np omg oh ah eh uh mm hm hmm".split(" ")
   );
@@ -81,10 +82,15 @@
       .filter((w) => [...w].length >= 2 || CJK_RE.test(w));
   }
 
+  function isInstagramUiLabel(text) {
+    const trimmed = String(text || "").trim();
+    return !trimmed || IG_UI_LABEL_RE.test(trimmed);
+  }
+
   function isWorthTranslating(text) {
     const trimmed = String(text || "").trim();
     if (!trimmed || trimmed.length > 2000) return false;
-    if (TIME_ONLY_RE.test(trimmed)) return false;
+    if (TIME_ONLY_RE.test(trimmed) || IG_UI_LABEL_RE.test(trimmed)) return false;
     const words = extractWords(squeezeElongation(trimmed));
     if (words.length === 0) return false;
     if (words.every((w) => UNIVERSAL_SLANG.has(w.toLowerCase()))) return false;
@@ -391,6 +397,7 @@
     primaryLang,
     squeezeElongation,
     extractWords,
+    isInstagramUiLabel,
     isWorthTranslating,
     isEffectivelySame,
     normalizeDiscordWebhookUrl,
