@@ -982,8 +982,12 @@
       });
 
       const sentHashes = Array.isArray(res?.sentHashes) ? res.sentHashes : [];
+      const skippedHashes = Array.isArray(res?.skippedHashes) ? res.skippedHashes : [];
+      const ackHashes = [...sentHashes, ...skippedHashes];
+      if (ackHashes.length > 0) {
+        await recordHashesToLedger(chatId, ackHashes);
+      }
       if (sentHashes.length > 0) {
-        await recordHashesToLedger(chatId, sentHashes);
         stats.webhookSentCount += sentHashes.length;
         const lastSender = remaining[Math.min(sentHashes.length - 1, remaining.length - 1)]?.sender || "";
         stats.webhookStatus = `Last sent: ${lastSender} (${stats.webhookSentCount} total)`;

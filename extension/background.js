@@ -323,6 +323,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
       if (Array.isArray(items) && items.length > 0) {
         const chunks = Core.chunkWebhookItems(items);
         const sentHashes = [];
+        const skippedHashes = [];
         let lastError = null;
 
         for (const chunk of chunks) {
@@ -332,7 +333,10 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
               imageUrl: d.imageUrl,
               imageDataUrl: d.imageDataUrl
             });
-            if (!fileAttachment && !d.original) continue;
+            if (!fileAttachment && !d.original) {
+              if (d.hash) skippedHashes.push(d.hash);
+              continue;
+            }
             const body = Core.buildDiscordWebhookPayload({
               ...d,
               attachmentName: fileAttachment?.isImage ? fileAttachment.filename : null
@@ -361,6 +365,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         return {
           ok: sentHashes.length > 0 || !lastError,
           sentHashes,
+          skippedHashes,
           error: lastError
         };
       }

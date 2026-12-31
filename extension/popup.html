@@ -48,7 +48,10 @@
       </select>
 
       <div id="deeplRow" class="hidden">
-        <label class="label" for="deeplApiKey">DeepL API Key</label>
+        <div class="row-between">
+          <label class="label" for="deeplApiKey">DeepL API Key</label>
+          <button id="toggleDeeplKey" type="button" class="link-btn">Show</button>
+        </div>
         <input id="deeplApiKey" type="password" class="input" placeholder="Paste DeepL Free (:fx) or Pro key" autocomplete="off" />
       </div>
 
@@ -65,9 +68,12 @@
           <span class="slider"></span>
         </label>
       </div>
-      <p class="hint">Sends incoming chat messages with Original first and Translation underneath.</p>
+      <p class="hint">Sends chat messages &amp; media to Discord (Original first, Translation underneath).</p>
 
-      <label class="label" for="webhookUrl">Webhook URL</label>
+      <div class="row-between">
+        <label class="label" for="webhookUrl">Webhook URL</label>
+        <button id="toggleWebhookUrl" type="button" class="link-btn">Show</button>
+      </div>
       <input id="webhookUrl" type="password" class="input" placeholder="https://discord.com/api/webhooks/..." autocomplete="off" />
 
       <label class="label" for="webhookScope">Forward scope</label>

@@ -10,4 +10,5 @@ Lightweight open-source Chrome/Chromium MV3 extension that auto-translates Insta
 | Loadable Chrome MV3 extension source | [extension/CONTEXT.md](extension/CONTEXT.md) |
 | Unit tests for translation heuristics and webhooks | [tests/test_core.mjs](tests/test_core.mjs) |
 | GitHub documentation & install guide | [README.md](README.md) |
+| Chrome Web Store privacy policy | [PRIVACY.md](PRIVACY.md) |
 | Link integrity check | `python -I _tools/links.py` |

@@ -11,9 +11,11 @@
     provider: $("provider"),
     deeplRow: $("deeplRow"),
     deeplApiKey: $("deeplApiKey"),
+    toggleDeeplKey: $("toggleDeeplKey"),
     rescanBtn: $("rescanBtn"),
     webhookEnabled: $("webhookEnabled"),
     webhookUrl: $("webhookUrl"),
+    toggleWebhookUrl: $("toggleWebhookUrl"),
     webhookScope: $("webhookScope"),
     chatIdRow: $("chatIdRow"),
     webhookChatId: $("webhookChatId"),
@@ -140,6 +142,14 @@
     syncVisibility();
     saveSettings(true);
   });
+  els.webhookEnabled.addEventListener("change", () => {
+    if (!els.webhookEnabled.checked) {
+      saveSettings(true);
+      setStatus("Webhook paused.");
+    } else if (!saveSettings(false)) {
+      els.webhookEnabled.checked = false;
+    }
+  });
   els.webhookScope.addEventListener("change", () => {
     syncVisibility();
     saveSettings(true);
@@ -147,6 +157,17 @@
   els.webhookCatchUp.addEventListener("change", () => saveSettings(true));
   els.webhookImages.addEventListener("change", () => saveSettings(true));
   els.webhookRole.addEventListener("change", () => saveSettings(true));
+
+  els.toggleDeeplKey.addEventListener("click", () => {
+    const show = els.deeplApiKey.type === "password";
+    els.deeplApiKey.type = show ? "text" : "password";
+    els.toggleDeeplKey.textContent = show ? "Hide" : "Show";
+  });
+  els.toggleWebhookUrl.addEventListener("click", () => {
+    const show = els.webhookUrl.type === "password";
+    els.webhookUrl.type = show ? "text" : "password";
+    els.toggleWebhookUrl.textContent = show ? "Hide" : "Show";
+  });
 
   els.pinCurrentChat.addEventListener("click", () => {
     if (activeChatId) {
