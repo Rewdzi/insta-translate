@@ -825,13 +825,31 @@
     return null;
   }
 
+  const UI_META_RE = /^(?:seen(?:\s+.*)?|sent(?:\s+\d+\s*[smhdw]\s+ago|\s+just\s+now)?|delivered|typing\.{0,3}|active\s+.*|you replied to.*|replied to .*|unsent a message)$/i;
+
+  function isRealChatMessage(el, bubbleEl, text) {
+    const trimmed = String(text || "").trim();
+    if (!trimmed || UI_META_RE.test(trimmed)) return false;
+    // Accept either a distinct styled bubble ancestor OR el itself styled as a bubble (common on IG sent messages!)
+    if (bubbleEl !== el) return true;
+    const style = getComputedStyle(el);
+    if (maxCornerRadius(style) >= 6 && hasBubbleSurface(style)) return true;
+    if (parseFloat(style.paddingLeft) >= 6 && parseFloat(style.paddingRight) >= 6) return true;
+    const parent = el.parentElement;
+    if (parent && parent.getAttribute("role") !== "row") {
+      const pStyle = getComputedStyle(parent);
+      if (maxCornerRadius(pStyle) >= 6 && hasBubbleSurface(pStyle)) return true;
+      if (parseFloat(pStyle.paddingLeft) >= 6 && parseFloat(pStyle.paddingRight) >= 6) return true;
+    }
+    return false;
+  }
+
   async function collectVisibleChatItems(chatContainer) {
     const rawEntries = [];
     for (const el of findMessageNodes(chatContainer)) {
       const bubbleEl = findBubbleHost(el, chatContainer);
-      if (bubbleEl === el) continue;
       const text = getOriginalMessageText(el);
-      if (!text) continue;
+      if (!isRealChatMessage(el, bubbleEl, text)) continue;
       rawEntries.push({ kind: "text", node: el, bubbleEl, text });
     }
 
@@ -882,7 +900,10 @@
   }
 
   function findPrecedingBubbleText(targetNode, chatContainer) {
-    const nodes = findMessageNodes(chatContainer).filter((el) => findBubbleHost(el, chatContainer) !== el);
+    const nodes = findMessageNodes(chatContainer).filter((el) => {
+      const bubbleEl = findBubbleHost(el, chatContainer);
+      return isRealChatMessage(el, bubbleEl, getOriginalMessageText(el));
+    });
     let prev = "";
     for (const el of nodes) {
       if (el === targetNode) return prev;
@@ -1082,13 +1103,14 @@
 
   function scheduleCatchUp(chatContainer) {
     if (!currentChatId || !isWebhookActiveHere() || catchUpDoneForChat === currentChatId) return;
-    if (catchUpTimer) clearTimeout(catchUpTimer);
+    // Do not reset once scheduled so typing/hover mutations cannot starve catch-up
+    if (catchUpTimer) return;
     catchUpTimer = setTimeout(() => {
       catchUpTimer = null;
       if (chatContainer?.isConnected) {
         runCatchUpForChat(chatContainer);
       }
-    }, 1300);
+    }, 1000);
   }
 
   async function processMessageNode(el, chatContainer, isLive) {
@@ -1103,7 +1125,7 @@
     }
 
     const bubbleEl = findBubbleHost(el, chatContainer);
-    const isRealBubble = bubbleEl !== el;
+    const isRealBubble = isRealChatMessage(el, bubbleEl, rawText);
     const own = detectIsOwnMessage(bubbleEl, chatContainer);
 
     if (!Core.isWorthTranslating(rawText)) {
@@ -1128,9 +1150,10 @@
     processedNodes.set(el, state);
 
     attachTranslateKey(el, bubbleEl, chatContainer, state);
+    const eligibleForWebhook = isRealBubble || Boolean(state.btn);
 
     if (own) {
-      if (isLive && isRealBubble && isWebhookActiveHere()) {
+      if (isLive && eligibleForWebhook && isWebhookActiveHere()) {
         const res = await translateMessage(rawText);
         maybeSendLiveWebhook({
           el,
