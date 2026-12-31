@@ -36,6 +36,7 @@
     webhookScope: "all",
     webhookChatId: "",
     webhookCatchUp: true,
+    webhookImages: true,
     // "primary" (0s) or "backup" (15s delay + chrome.storage.sync dedupe check)
     webhookRole: "primary"
   };
@@ -159,11 +160,34 @@
     return `@${handle}`;
   }
 
-  function buildDiscordWebhookPayload({ chatTitle, sender, own, original, translated, fromLang, toLang, provider }) {
+  function stableMediaKey(src) {
+    if (typeof src !== "string" || !src.trim()) return null;
+    const trimmed = src.trim();
+    if (!/^https?:\/\//i.test(trimmed)) return null;
+    try {
+      const u = new URL(trimmed);
+      return u.pathname || null;
+    } catch {
+      return null;
+    }
+  }
+
+  function buildDiscordWebhookPayload({
+    chatTitle,
+    sender,
+    own,
+    original,
+    translated,
+    fromLang,
+    toLang,
+    provider,
+    attachmentName
+  }) {
     const authorName = own
       ? "You"
       : (sender || chatTitle || "Instagram Direct");
 
+    const hasOriginal = Boolean(original && String(original).trim());
     const hasTranslation = Boolean(translated && String(translated).trim());
     const langTag = hasTranslation && fromLang && toLang
       ? `${fromLang.toUpperCase()} → ${toLang.toUpperCase()}`
@@ -198,8 +222,12 @@
           value: escapeDiscordMarkdown(translated).slice(0, 1024) || "—"
         }
       ];
-    } else {
-      embed.description = escapeDiscordMarkdown(original).slice(0, 4096) || "—";
+    } else if (hasOriginal) {
+      embed.description = escapeDiscordMarkdown(original).slice(0, 4096);
+    }
+
+    if (attachmentName) {
+      embed.image = { url: `attachment://${attachmentName}` };
     }
 
     return {
@@ -314,6 +342,7 @@
     normalizeDiscordWebhookUrl,
     escapeDiscordMarkdown,
     extractInstagramHandleFromHref,
+    stableMediaKey,
     buildDiscordWebhookPayload,
     fnv1aHash,
     makeWebhookFingerprint,

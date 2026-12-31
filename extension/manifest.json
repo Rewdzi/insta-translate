@@ -24,6 +24,8 @@
   ],
   "host_permissions": [
     "*://www.instagram.com/*",
+    "*://*.cdninstagram.com/*",
+    "*://*.fbcdn.net/*",
     "https://api-free.deepl.com/*",
     "https://api.deepl.com/*",
     "https://translate.googleapis.com/*",

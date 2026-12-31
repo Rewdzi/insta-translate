@@ -16,6 +16,7 @@
   let detectedPeerLang = null;
 
   let processedNodes = new WeakMap();
+  let processedImages = new WeakSet();
   let stateByButton = new WeakMap();
   const inFlightWebhookHashes = new Set();
   const localTranslators = new Map();
@@ -741,46 +742,182 @@
     return getCleanText(el);
   }
 
-  function collectVisibleBubbleItems(chatContainer) {
-    const nodes = findMessageNodes(chatContainer);
-    const items = [];
-    let prevText = "";
-    for (const el of nodes) {
+  function isCandidateChatImage(img) {
+    if (!img || img.nodeType !== Node.ELEMENT_NODE) return false;
+    if (img.closest(".it-header-controls, header, nav, footer, form, [aria-hidden='true']")) return false;
+    const parentLink = img.closest("a[href]");
+    if (parentLink && Core.extractInstagramHandleFromHref(parentLink.getAttribute("href"))) return false;
+    const alt = img.getAttribute("alt") || "";
+    if (/profile\s+picture/i.test(alt)) return false;
+    const src = img.currentSrc || img.src || "";
+    if (!src || /(?:static\.cdninstagram\.com|\/rsrc\.php\/|emoji)/i.test(src)) return false;
+
+    if (!img.complete || img.naturalWidth === 0) {
+      if (!img.dataset.itImgWait) {
+        img.dataset.itImgWait = "1";
+        img.addEventListener("load", () => scheduleScan(true), { once: true });
+      }
+      return false;
+    }
+
+    const r = img.getBoundingClientRect();
+    return r.width >= 80 && r.height >= 80 && img.naturalWidth >= 80 && img.naturalHeight >= 80;
+  }
+
+  function findChatImages(container) {
+    if (!container) return [];
+    const out = [];
+    const seen = new Set();
+    const rows = container.querySelectorAll('div[role="row"]');
+    const roots = rows.length > 0 ? Array.from(rows) : [container];
+    for (const root of roots) {
+      for (const img of root.querySelectorAll("img")) {
+        if (!seen.has(img) && isCandidateChatImage(img)) {
+          seen.add(img);
+          out.push(img);
+        }
+      }
+    }
+    return out;
+  }
+
+  async function readBlobUrlAsDataUrl(src) {
+    try {
+      const res = await fetch(src);
+      if (!res.ok) return null;
+      const blob = await res.blob();
+      if (!blob || blob.size === 0 || blob.size > 9.5 * 1024 * 1024) return null;
+      return await new Promise((resolve) => {
+        const reader = new FileReader();
+        reader.onloadend = () => resolve(typeof reader.result === "string" ? reader.result : null);
+        reader.onerror = () => resolve(null);
+        reader.readAsDataURL(blob);
+      });
+    } catch {
+      return null;
+    }
+  }
+
+  async function prepareImageWebhookData(img, chatId, own, prevText) {
+    const src = img.currentSrc || img.src || "";
+    if (!src) return null;
+
+    if (src.startsWith("data:image/")) {
+      const contentHash = Core.fnv1aHash(`${src.slice(0, 8192)}:${src.length}`);
+      const hash = Core.makeWebhookFingerprint({ chatId, own, text: `imgb:${contentHash}`, prevText });
+      return { hash, imageUrl: null, imageDataUrl: src };
+    }
+
+    if (src.startsWith("blob:")) {
+      const dataUrl = await readBlobUrlAsDataUrl(src);
+      if (!dataUrl) return null;
+      const contentHash = Core.fnv1aHash(`${dataUrl.slice(0, 8192)}:${dataUrl.length}`);
+      const hash = Core.makeWebhookFingerprint({ chatId, own, text: `imgb:${contentHash}`, prevText });
+      return { hash, imageUrl: null, imageDataUrl: dataUrl };
+    }
+
+    if (/^https:\/\//i.test(src)) {
+      const stableKey = Core.stableMediaKey(src) || src;
+      const hash = Core.makeWebhookFingerprint({ chatId, own, text: `img:${stableKey}`, prevText });
+      return { hash, imageUrl: src, imageDataUrl: null };
+    }
+
+    return null;
+  }
+
+  async function collectVisibleChatItems(chatContainer) {
+    const rawEntries = [];
+    for (const el of findMessageNodes(chatContainer)) {
       const bubbleEl = findBubbleHost(el, chatContainer);
-      if (bubbleEl === el) continue; // Only real styled chat bubbles (never timestamps/"Seen")
+      if (bubbleEl === el) continue;
       const text = getOriginalMessageText(el);
       if (!text) continue;
-      const own = detectIsOwnMessage(bubbleEl, chatContainer);
-      const hash = Core.makeWebhookFingerprint({
-        chatId: currentChatId,
-        own,
-        text,
-        prevText
-      });
-      items.push({ el, bubbleEl, own, text, prevText, hash });
-      prevText = text;
+      rawEntries.push({ kind: "text", node: el, bubbleEl, text });
+    }
+
+    if (settings.webhookImages !== false) {
+      for (const img of findChatImages(chatContainer)) {
+        rawEntries.push({ kind: "image", node: img, bubbleEl: img });
+      }
+    }
+
+    // Sort in true DOM chronological order (top -> bottom)
+    rawEntries.sort((a, b) => {
+      if (a.node === b.node) return 0;
+      const pos = a.node.compareDocumentPosition(b.node);
+      return pos & Node.DOCUMENT_POSITION_FOLLOWING ? -1 : 1;
+    });
+
+    const items = [];
+    let prevText = "";
+    for (const entry of rawEntries) {
+      const own = detectIsOwnMessage(entry.bubbleEl, chatContainer);
+      if (entry.kind === "text") {
+        const hash = Core.makeWebhookFingerprint({
+          chatId: currentChatId,
+          own,
+          text: entry.text,
+          prevText
+        });
+        items.push({ kind: "text", el: entry.node, bubbleEl: entry.bubbleEl, own, text: entry.text, prevText, hash });
+        prevText = entry.text;
+      } else {
+        const imgData = await prepareImageWebhookData(entry.node, currentChatId, own, prevText);
+        if (!imgData) continue;
+        items.push({
+          kind: "image",
+          el: entry.node,
+          bubbleEl: entry.bubbleEl,
+          own,
+          text: "",
+          prevText,
+          hash: imgData.hash,
+          imageUrl: imgData.imageUrl,
+          imageDataUrl: imgData.imageDataUrl
+        });
+        prevText = `[img:${imgData.hash}]`;
+      }
     }
     return items;
   }
 
-  function findPrecedingBubbleText(el, chatContainer) {
-    const items = collectVisibleBubbleItems(chatContainer);
-    const idx = items.findIndex((it) => it.el === el);
-    return idx > 0 ? items[idx - 1].text : "";
+  function findPrecedingBubbleText(targetNode, chatContainer) {
+    const nodes = findMessageNodes(chatContainer).filter((el) => findBubbleHost(el, chatContainer) !== el);
+    let prev = "";
+    for (const el of nodes) {
+      if (el === targetNode) return prev;
+      const pos = el.compareDocumentPosition(targetNode);
+      if (pos & Node.DOCUMENT_POSITION_FOLLOWING) {
+        prev = getOriginalMessageText(el);
+      } else {
+        break;
+      }
+    }
+    return prev;
   }
 
-  async function dispatchWebhookItem({ hash, chatId, el, chatContainer, own, original, translated, fromLang, provider }) {
+  async function dispatchWebhookItem({
+    hash,
+    chatId,
+    el,
+    chatContainer,
+    own,
+    original,
+    translated,
+    fromLang,
+    provider,
+    imageUrl,
+    imageDataUrl
+  }) {
     if (!isWebhookActiveHere() || !chatId || !hash) return;
     if (inFlightWebhookHashes.has(hash)) return;
     inFlightWebhookHashes.add(hash);
 
     try {
-      // Check persisted ledger first
       const beforeLedger = await readMergedLedger();
       const beforeKnown = new Set(beforeLedger.chats[chatId]?.hashes || []);
       if (beforeKnown.has(hash)) return;
 
-      // Cross-device dedupe: Backup device waits 15s, then re-checks chrome.storage.sync
       if (settings.webhookRole === "backup") {
         await new Promise((r) => setTimeout(r, BACKUP_DELAY_MS));
         if (!isWebhookActiveHere()) return;
@@ -800,11 +937,13 @@
             chatTitle,
             sender,
             own,
-            original,
+            original: original || "",
             translated: translated || null,
             fromLang: fromLang || null,
             toLang: settings.targetLang || "en",
-            provider: provider || null
+            provider: provider || null,
+            imageUrl: imageUrl || null,
+            imageDataUrl: imageDataUrl || null
           }
         }
       });
@@ -815,6 +954,30 @@
     } finally {
       inFlightWebhookHashes.delete(hash);
     }
+  }
+
+  async function maybeSendLiveImageWebhook(img, chatContainer) {
+    if (!isWebhookActiveHere() || settings.webhookImages === false || !currentChatId) return;
+    if (catchUpDoneForChat !== currentChatId) return;
+    if (processedImages.has(img)) return;
+    processedImages.add(img);
+
+    const own = detectIsOwnMessage(img, chatContainer);
+    const prevText = findPrecedingBubbleText(img, chatContainer);
+    const imgData = await prepareImageWebhookData(img, currentChatId, own, prevText);
+    if (!imgData) return;
+
+    await dispatchWebhookItem({
+      hash: imgData.hash,
+      chatId: currentChatId,
+      el: img,
+      chatContainer,
+      own,
+      original: "",
+      translated: null,
+      imageUrl: imgData.imageUrl,
+      imageDataUrl: imgData.imageDataUrl
+    });
   }
 
   async function maybeSendLiveWebhook({ el, chatContainer, own, original, translated, fromLang, provider }) {
@@ -844,10 +1007,14 @@
     const chatId = currentChatId;
     if (!chatId || !isWebhookActiveHere() || catchUpDoneForChat === chatId) return;
 
-    const items = collectVisibleBubbleItems(chatContainer);
+    const items = await collectVisibleChatItems(chatContainer);
     if (items.length === 0) return;
 
     catchUpDoneForChat = chatId;
+    for (const item of items) {
+      if (item.kind === "image") processedImages.add(item.el);
+    }
+
     const ledger = await readMergedLedger();
     const chatEntry = ledger.chats[chatId];
     const initialized = Boolean(chatEntry?.init);
@@ -858,21 +1025,33 @@
       maxItems: 40
     });
 
-    // First time webhook is active in this chat -> seed visible history without spamming Discord
     if (seedHashes.length > 0) {
       await recordHashesToLedger(chatId, seedHashes);
       return;
     }
 
-    // If catch-up toggle is OFF, record visible messages as seen without sending backlog
     if (settings.webhookCatchUp === false) {
       await recordHashesToLedger(chatId, items.map((it) => it.hash));
       return;
     }
 
-    // Send missed messages strictly in chronological order (top -> bottom)
     for (const item of toSend) {
       if (currentChatId !== chatId || !isWebhookActiveHere()) break;
+      if (item.kind === "image") {
+        await dispatchWebhookItem({
+          hash: item.hash,
+          chatId,
+          el: item.el,
+          chatContainer,
+          own: item.own,
+          original: "",
+          translated: null,
+          imageUrl: item.imageUrl,
+          imageDataUrl: item.imageDataUrl
+        });
+        continue;
+      }
+
       const st = processedNodes.get(item.el);
       let translated = st?.translated || null;
       let fromLang = null;
@@ -1050,7 +1229,15 @@
       for (const el of nodes) {
         processMessageNode(el, container, liveNow);
       }
-      if (nodes.length > 0 && isWebhookActiveHere() && catchUpDoneForChat !== currentChatId) {
+      if (settings.webhookImages !== false && isWebhookActiveHere()) {
+        const imgs = findChatImages(container);
+        if (liveNow && catchUpDoneForChat === currentChatId) {
+          for (const img of imgs) {
+            maybeSendLiveImageWebhook(img, container);
+          }
+        }
+      }
+      if ((nodes.length > 0 || findChatImages(container).length > 0) && isWebhookActiveHere() && catchUpDoneForChat !== currentChatId) {
         scheduleCatchUp(container);
       }
     }, 150);

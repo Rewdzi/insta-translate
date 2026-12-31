@@ -148,24 +148,90 @@ async function handleTranslate({ text, targetLang, provider, deeplApiKey }) {
 
 const webhookQueue = [];
 let webhookDraining = false;
+const MAX_UPLOAD_BYTES = 9.5 * 1024 * 1024;
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-async function postDiscordWebhook(webhookUrl, payload) {
+function extFromMime(mime) {
+  const m = String(mime || "").toLowerCase().split(";")[0].trim();
+  if (m === "image/png") return "png";
+  if (m === "image/gif") return "gif";
+  if (m === "image/webp") return "webp";
+  if (m === "image/avif") return "avif";
+  return "jpg";
+}
+
+function decodeDataUrlToBlob(dataUrl) {
+  const m = /^data:(image\/[a-z0-9.+-]+);base64,([A-Za-z0-9+/=\s]+)$/i.exec(String(dataUrl || ""));
+  if (!m) return null;
+  const mime = m[1].toLowerCase();
+  const binary = atob(m[2].replace(/\s+/g, ""));
+  if (binary.length === 0 || binary.length > MAX_UPLOAD_BYTES) return null;
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return {
+    blob: new Blob([bytes], { type: mime }),
+    filename: `image.${extFromMime(mime)}`
+  };
+}
+
+async function resolveImageAttachment({ imageUrl, imageDataUrl }) {
+  if (imageDataUrl) {
+    return decodeDataUrlToBlob(imageDataUrl);
+  }
+  if (!imageUrl || !/^https:\/\//i.test(imageUrl)) return null;
+  try {
+    const res = await fetch(imageUrl, {
+      method: "GET",
+      credentials: "omit",
+      signal: AbortSignal.timeout(12000)
+    });
+    if (!res.ok) return null;
+    const ct = res.headers.get("content-type") || "";
+    if (!ct.toLowerCase().startsWith("image/")) return null;
+    const blob = await res.blob();
+    if (!blob || blob.size === 0 || blob.size > MAX_UPLOAD_BYTES) return null;
+    return {
+      blob,
+      filename: `image.${extFromMime(blob.type || ct)}`
+    };
+  } catch {
+    return null;
+  }
+}
+
+async function postDiscordWebhook(webhookUrl, payload, fileAttachment = null) {
   const normalized = Core.normalizeDiscordWebhookUrl(webhookUrl);
   if (!normalized) {
     return { ok: false, error: "Invalid Discord webhook URL" };
   }
 
-  const res = await fetch(normalized, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(payload),
-    credentials: "omit",
-    signal: AbortSignal.timeout(10000)
-  });
+  let fetchOpts;
+  if (fileAttachment?.blob) {
+    const form = new FormData();
+    form.append("payload_json", JSON.stringify(payload));
+    form.append("files[0]", fileAttachment.blob, fileAttachment.filename || "image.jpg");
+    fetchOpts = {
+      method: "POST",
+      body: form,
+      credentials: "omit",
+      signal: AbortSignal.timeout(20000)
+    };
+  } else {
+    fetchOpts = {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+      credentials: "omit",
+      signal: AbortSignal.timeout(10000)
+    };
+  }
+
+  const res = await fetch(normalized, fetchOpts);
 
   if (res.status === 429) {
     let retryAfterMs = 1500;
@@ -194,7 +260,7 @@ async function drainWebhookQueue() {
       let result = { ok: false, error: "Failed" };
       for (let attempt = 0; attempt < 3; attempt += 1) {
         try {
-          result = await postDiscordWebhook(job.webhookUrl, job.payload);
+          result = await postDiscordWebhook(job.webhookUrl, job.payload, job.fileAttachment || null);
         } catch (err) {
           result = { ok: false, error: String(err?.message || err) };
         }
@@ -214,9 +280,9 @@ async function drainWebhookQueue() {
   }
 }
 
-function enqueueDiscordWebhook(webhookUrl, payload) {
+function enqueueDiscordWebhook(webhookUrl, payload, fileAttachment = null) {
   return new Promise((resolve) => {
-    webhookQueue.push({ webhookUrl, payload, resolve });
+    webhookQueue.push({ webhookUrl, payload, fileAttachment, resolve });
     drainWebhookQueue();
   });
 }
@@ -233,8 +299,25 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
 
   if (message.type === "IT_WEBHOOK_SEND") {
     const { webhookUrl, data } = message.payload || {};
-    const body = Core.buildDiscordWebhookPayload(data || {});
-    enqueueDiscordWebhook(webhookUrl, body)
+    (async () => {
+      const d = data || {};
+      let fileAttachment = null;
+      if (d.imageUrl || d.imageDataUrl) {
+        fileAttachment = await resolveImageAttachment({
+          imageUrl: d.imageUrl,
+          imageDataUrl: d.imageDataUrl
+        });
+        // If this was an image-only webhook and we couldn't fetch the image, skip empty embed
+        if (!fileAttachment && !d.original) {
+          return { ok: false, error: "Image fetch failed" };
+        }
+      }
+      const body = Core.buildDiscordWebhookPayload({
+        ...d,
+        attachmentName: fileAttachment?.filename || null
+      });
+      return enqueueDiscordWebhook(webhookUrl, body, fileAttachment);
+    })()
       .then(sendResponse)
       .catch((err) => sendResponse({ ok: false, error: String(err?.message || err) }));
     return true;

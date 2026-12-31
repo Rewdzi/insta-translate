@@ -567,6 +567,13 @@
         el("span", { className: "it-pop-slider" })
       ]);
 
+      const imagesInput = el("input", { type: "checkbox" });
+      imagesInput.checked = s.webhookImages !== false;
+      const imagesSwitch = el("label", { className: "it-pop-switch" }, [
+        imagesInput,
+        el("span", { className: "it-pop-slider" })
+      ]);
+
       const roleSelect = el("select", { className: "it-pop-input" }, [
         el("option", { value: "primary", textContent: "Primary (send immediately)" }),
         el("option", { value: "backup", textContent: "Backup (wait 15s, skip if synced)" })
@@ -593,6 +600,7 @@
           webhookScope: scope,
           webhookChatId: pinnedId,
           webhookCatchUp: catchUpInput.checked,
+          webhookImages: imagesInput.checked,
           webhookRole: roleSelect.value
         });
         refreshHeaderIcons();
@@ -655,6 +663,10 @@
           el("div", { className: "it-pop-row", style: "margin-top:8px;" }, [
             el("span", { className: "it-pop-label", style: "margin:0;", textContent: "Catch up missed messages" }),
             catchUpSwitch
+          ]),
+          el("div", { className: "it-pop-row", style: "margin-top:8px;" }, [
+            el("span", { className: "it-pop-label", style: "margin:0;", textContent: "Repost chat images as files" }),
+            imagesSwitch
           ]),
           el("label", { className: "it-pop-label", textContent: "Device role (multi-device dedupe)" }),
           roleSelect,

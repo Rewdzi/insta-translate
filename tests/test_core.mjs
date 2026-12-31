@@ -125,3 +125,25 @@ test("pruneWebhookLedger stays strictly under chrome.storage.sync 8KB item limit
   const pruned = Core.pruneWebhookLedger(big, 6400);
   assert.ok(JSON.stringify(pruned).length <= 6400);
 });
+
+test("stableMediaKey strips rotating CDN query params and ignores blob URLs", () => {
+  const url1 = "https://scontent.cdninstagram.com/v/t51.2885-15/12345_n.jpg?stp=dst-jpg&oh=aaa&oe=111";
+  const url2 = "https://scontent.cdninstagram.com/v/t51.2885-15/12345_n.jpg?stp=dst-jpg&oh=bbb&oe=222";
+  assert.equal(Core.stableMediaKey(url1), Core.stableMediaKey(url2));
+  assert.equal(Core.stableMediaKey("blob:https://www.instagram.com/abcd-1234"), null);
+});
+
+test("buildDiscordWebhookPayload embeds image file attachment cleanly without dummy text", () => {
+  const payload = Core.buildDiscordWebhookPayload({
+    chatTitle: "@jazmin_mel",
+    sender: "You",
+    own: true,
+    original: "",
+    translated: null,
+    attachmentName: "image.jpg"
+  });
+  assert.equal(payload.embeds[0].author.name, "You");
+  assert.equal(payload.embeds[0].image.url, "attachment://image.jpg");
+  assert.equal(payload.embeds[0].description, undefined);
+  assert.equal(payload.embeds[0].fields, undefined);
+});
